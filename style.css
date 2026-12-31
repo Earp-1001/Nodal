@@ -1432,3 +1432,5 @@ body.light #toolbar .fxmag{background:linear-gradient(180deg,rgba(255,255,255,.8
 #toolbar button .ic svg{display:block}
 #toolbar button .lbl{display:block;line-height:1.15}
 #toolbar .fxmag .fxclone{justify-content:flex-start}
+
+.brandver{font-size:10px;font-weight:400;opacity:.55;letter-spacing:0}

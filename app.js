@@ -1,3 +1,4 @@
+var NODAL_VERSION = "v2026.12.31-1340";
 /* 节点式生成工作流 API版 — 全部逻辑（纯原生，无框架无构建）
    多厂商 API：火山方舟 / 可灵 / 阿里百炼万相 / Runway / Luma / Pika / MiniMax 海螺 /
    OpenAI 兼容 / 完全自定义模板，视频、图片、文本各自可切换厂商 */
@@ -14,7 +15,8 @@ var DEFAULT_SETTINGS = {
   textModel: "doubao-seed-2-0-mini",
   pollSec: 5,
   defRatioImg: "16:9", defRatioVid: "16:9", /* 图片/视频分别记忆：节点里改一次比例，后续新建同类节点沿用 */
-  defRes: "480p", defDuration: 5, defAudio: true,
+  defRes: "480p", defResVid: "480p", defResImg: "2K", /* 清晰度图片/视频分别记忆：选哪个后面默认哪个，切模型不改 */
+  defDuration: 5, defAudio: true,
   draftMode: false, confirmGate: true, logicExpand: true, costThreshold: 0,
   dots: true, dotGap: 24, zoomSens: 1, nodeExpanded: false, contextMenu: true,
   /* 多厂商：video/image/text 各自选厂商，每厂商独立配置（见 PROVIDERS / normalizeSettings） */
@@ -68,6 +70,31 @@ var runtime = {};       /* id -> {abort:fn, startedAt, timer} 生成中运行时
 function uid(){ return "n" + Date.now().toString(36) + Math.random().toString(36).slice(2,8); }
 function nodeById(id){ for (var i=0;i<state.nodes.length;i++) if (state.nodes[i].id===id) return state.nodes[i]; return null; }
 function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
+/* 安全：媒体 URL 白名单（导入 JSON/厂商返回不可信，防属性注入与 javascript: 等） */
+function safeMediaUrl(u){
+  u = String(u || "");
+  if (/^data:image\/(png|jpe?g|webp|gif|avif);base64,[a-z0-9+/=\s]+$/i.test(u)) return u;
+  if (/^data:video\/(mp4|webm|quicktime);base64,[a-z0-9+/=\s]+$/i.test(u)) return u;
+  if (/^blob:/i.test(u)) return u;
+  try { var x = new URL(u); if (x.protocol === "https:" || x.protocol === "http:") return u; } catch(e){}
+  return "";
+}
+function mediaSrc(u){ return esc(safeMediaUrl(u)); }
+function safeFileName(name){
+  var n = String(name || "file").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
+    .replace(/^\.+/, "").replace(/\.+$/, "").slice(0, 120);
+  if (!n || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(n)) n = "file-" + n;
+  return n;
+}
+function stripDangerousKeys(o){
+  if (!o || typeof o !== "object") return o;
+  if (Array.isArray(o)){ o.forEach(stripDangerousKeys); return o; }
+  Object.keys(o).forEach(function(k){
+    if (k === "__proto__" || k === "constructor" || k === "prototype") delete o[k];
+    else stripDangerousKeys(o[k]);
+  });
+  return o;
+}
 
 /* 内联 SVG 线性图标（统一 24 画布 / 1.7 描边），全站不用 emoji */
 var ICON_PATHS = {
@@ -199,15 +226,81 @@ function rememberRatio(n){
   else state.settings.defRatioVid = n.ratio;
   state.settings.defRatio = state.settings.defRatioImg;
 }
+/* 清晰度记忆：图片（1K/2K/4K）与视频（480p/720p/1080p）分别记，
+   用户在节点里选哪个，后面新建/派生/Agent 建的同类节点默认哪个；
+   切模型/厂商/自动切模型都不许改记忆，模型不支持时只降当前节点。 */
+var VID_RES = ["480p","720p","1080p"], IMG_RES = ["1K","2K","4K"];
+function normalizeResDefaults(raw){
+  var st = state.settings;
+  if (raw && !raw.defResVid && /^(480|720|1080)p$/.test(raw.defRes || "")) st.defResVid = raw.defRes;
+  if (!/^(480|720|1080)p$/.test(st.defResVid || "")) st.defResVid = "480p";
+  if (!/^(1K|2K|4K)$/.test(st.defResImg || "")) st.defResImg = "2K";
+  st.defRes = st.defResVid; /* 兼容旧版读取 */
+}
+function rememberedRes(type){
+  return type === "image" ? (state.settings.defResImg || "2K")
+                          : (state.settings.defResVid || state.settings.defRes || "480p");
+}
+function rememberRes(n){
+  if (!n || (n.type !== "image" && n.type !== "video")) return;
+  if (n.type === "image"){ if (IMG_RES.indexOf(n.resolution) >= 0) state.settings.defResImg = n.resolution; }
+  else if (VID_RES.indexOf(n.resolution) >= 0){
+    state.settings.defResVid = n.resolution; state.settings.defRes = n.resolution;
+  }
+}
+/* 模型最高支持清晰度（目录 res 是该模型常用档，按已知上限保守判定）：
+   mini/fast 最高 720p，其余视频模型不降档。返回降档后的值或 null=不用降 */
+function clampResForModel(type, modelId, res){
+  if (type === "video" && /seedance-2-0-(mini|fast)/.test(modelId || "") && res === "1080p") return "720p";
+  return null;
+}
+function sanitizeImportedData(d){
+  stripDangerousKeys(d);
+  var workflows = [];
+  var src = Array.isArray(d.workflows) ? d.workflows
+    : (d.workflow ? [d.workflow] : (Array.isArray(d.nodes) ? [{name:"导入的工作流",nodes:d.nodes,view:d.view,counter:d.counter,agentMsgs:[]}] : []));
+  src.slice(0,50).forEach(function(w){
+    if (!w || typeof w !== "object") return;
+    var nodes = (Array.isArray(w.nodes) ? w.nodes : []).slice(0,500).filter(function(n){
+      return n && typeof n === "object" && ["image","video","group"].indexOf(n.type) >= 0;
+    }).map(function(n){
+      n.id = String(n.id || uid()).slice(0,80);
+      n.title = String(n.title || "节点").slice(0,120);
+      n.prompt = String(n.prompt || "").slice(0,20000);
+      n.media = n.media ? (safeMediaUrl(n.media) || null) : null;
+      if (!n.media) n.confirmed = false;
+      n.refs = (Array.isArray(n.refs) ? n.refs : []).slice(0,20).map(String);
+      n.x = Math.max(-1e6, Math.min(1e6, +n.x || 0));
+      n.y = Math.max(-1e6, Math.min(1e6, +n.y || 0));
+      if (n.error) n.error = String(n.error).slice(0,2000);
+      if (n.warn) n.warn = String(n.warn).slice(0,2000);
+      return n;
+    });
+    var msgs = (Array.isArray(w.agentMsgs) ? w.agentMsgs : []).slice(-200).map(function(m){
+      m = (m && typeof m === "object") ? m : {};
+      var card = (m.card && typeof m.card === "object") ? m.card : null;
+      if (card){ card.done = true; delete card.plan; } /* 导入的计划卡一律失效，防点击执行外来计划 */
+      return { role: m.role === "user" ? "user" : "agent",
+        text: String(m.text || "").slice(0,5000), card: card };
+    });
+    workflows.push({ id: String(w.id || uid()).slice(0,80),
+      name: String(w.name || "工作流").slice(0,80), nodes: nodes,
+      view: (w.view && typeof w.view === "object") ? w.view : {x:0,y:0,scale:1},
+      counter: (w.counter && typeof w.counter === "object") ? w.counter : {image:0,video:0},
+      agentMsgs: msgs });
+  });
+  d.workflows = workflows;
+  return d;
+}
 function load(){
   try {
     var raw = localStorage.getItem(LS_KEY);
     if (!raw){ ensureWorkflow(); return; }
-    var d = JSON.parse(raw);
+    var d = sanitizeImportedData(JSON.parse(raw));
     state._hadData = true;
     if (d.settings) state.settings = Object.assign({}, DEFAULT_SETTINGS, d.settings);
     normalizeSettings(d.settings);
-    normalizeRatioDefaults(d.settings);
+    normalizeRatioDefaults(d.settings); normalizeResDefaults(d.settings);
     if (state.settings.vidModel === "doubao-seedance-2-6-261215") state.settings.vidModel = DEFAULT_SETTINGS.vidModel;
     if (Array.isArray(d.workflows)){
       state.workflows = d.workflows; /* 空数组 = 用户删光了项目，不自动重建 */
@@ -225,6 +318,7 @@ function load(){
     state.counter = wf ? (wf.counter || {image:0,video:0}) : {image:0,video:0};
     agentMsgs = wf ? (wf.agentMsgs || []) : [];
     state.nodes.forEach(function(n){ if (n.status==="generating") n.status = n.media ? "done" : "empty"; });
+    if (typeof repairTailFrameLinks === "function" && repairTailFrameLinks()) save();
   } catch(e){ ensureWorkflow(); }
 }
 function ensureWorkflow(){
@@ -307,6 +401,24 @@ function zoomAt(sx, sy, factor){
   if (typeof picker !== "undefined" && picker.open) closePicker(); /* 缩放后选择器位置失效，先关 */
   applyView(); save();
 }
+/* 画布安全区：避开左侧/右侧工具栏、顶部品牌与工作流标签、底部 Dock、
+   打开的 Agent/日志面板。适应画布、定位、新建节点、拖节点都以它为准，
+   节点不再被工具栏/品牌遮住够不着。 */
+function safeInsets(){
+  var W = canvasEl.clientWidth, H = canvasEl.clientHeight;
+  var ins = { left: 24, right: 24, top: 76, bottom: 24 };
+  if (W > 700){
+    if (state.settings.toolbarSide === "right") ins.right = 96; else ins.left = 96;
+  } else { ins.top = 64; ins.bottom = 104; }
+  ["agentPanel", "logPanel"].forEach(function(id){
+    var el = document.getElementById(id);
+    if (el && el.classList.contains("open"))
+      ins.right = Math.max(ins.right, Math.min(W * 0.94, el.offsetWidth || 380) + 16);
+  });
+  if (ins.left + ins.right > W - 120) ins.right = Math.max(12, W - ins.left - 120);
+  if (ins.top + ins.bottom > H - 120) ins.bottom = Math.max(12, H - ins.top - 120);
+  return ins;
+}
 function fitView(){
   if (!layerNodes().length){ state.view = { x: 0, y: 0, scale: 1 }; applyView(); save(); return; }
   var minX=1e9,minY=1e9,maxX=-1e9,maxY=-1e9;
@@ -315,15 +427,19 @@ function fitView(){
     minX=Math.min(minX,n.x); minY=Math.min(minY,n.y);
     maxX=Math.max(maxX,n.x+nodeW()); maxY=Math.max(maxY,n.y+h);
   });
-  var W = canvasEl.clientWidth, H = canvasEl.clientHeight, pad = 90;
-  var s = Math.min(1.2, Math.max(0.15, Math.min((W-pad*2)/(maxX-minX), (H-pad*2)/(maxY-minY))));
+  var W = canvasEl.clientWidth, H = canvasEl.clientHeight, ins = safeInsets(), pad = 28;
+  var aw = Math.max(120, W - ins.left - ins.right - pad*2);
+  var ah = Math.max(120, H - ins.top - ins.bottom - pad*2);
+  var s = Math.min(1.2, Math.max(0.15, Math.min(aw/(maxX-minX), ah/(maxY-minY))));
   state.view.scale = s;
-  state.view.x = (W - (maxX-minX)*s)/2 - minX*s;
-  state.view.y = (H - (maxY-minY)*s)/2 - minY*s;
+  state.view.x = ins.left + pad + (aw - (maxX-minX)*s)/2 - minX*s;
+  state.view.y = ins.top + pad + (ah - (maxY-minY)*s)/2 - minY*s;
   applyView(); save();
 }
 function viewCenterWorld(){
-  return screenToWorld(canvasEl.clientWidth/2, canvasEl.clientHeight/2);
+  var ins = safeInsets();
+  return screenToWorld((ins.left + canvasEl.clientWidth - ins.right)/2,
+                       (ins.top + canvasEl.clientHeight - ins.bottom)/2);
 }
 function findFreeSpot(wx, wy){
   var x = wx, y = wy, guard = 0;
@@ -396,7 +512,7 @@ function createNode(type, wx, wy){
     title: nextNodeTitle(type),
     prompt: "", ratio: type === "video" ? (state.settings.defRatioVid || "16:9")
                                       : (state.settings.defRatioImg || "16:9"),
-    duration: state.settings.defDuration || 5, resolution: state.settings.defRes || "480p",
+    duration: state.settings.defDuration || 5, resolution: rememberedRes(type),
     genAudio: state.settings.defAudio !== false,
     media: null, confirmed: false, status: "empty", error: "", warn: "",
     expanded: !!state.settings.nodeExpanded, refs: [], taskId: "", logic: "", layerId: currentLayerId(),
@@ -467,7 +583,7 @@ function frameSlotsHtml(n){
         '<span class="fmeta"><b>' + role + '</b><small>未连</small></span></div>';
     var u = nodeById(n.refs[refIdx]);
     var thumb = u && u.media
-      ? '<img class="fthumb" src="' + u.media + '" alt="">'
+      ? '<img class="fthumb" src="' + mediaSrc(u.media) + '" alt="">'
       : '<span class="fthumb">' + icon("image") + '</span>';
     return '<div class="frameslot" title="' + esc(u ? u.title : "") + '">' + thumb +
       '<span class="fmeta"><b>' + role + '</b><small>@' + (refIdx + 1) + ' · ' +
@@ -580,6 +696,59 @@ function removeRef(down, upId){
   down.refs = down.refs.filter(function(r){ return r !== upId; });
   syncPromptTokens(down, true);
 }
+/* 连线方向纠正：已有图片（有媒体）连到视频节点时，无论从哪边拖，
+   都作首帧/尾帧上游，而不是变成视频的下游图片。
+   空图片节点仍按拖动方向（派生图）。 */
+function smartConnect(down, up){
+  if (down.type === "image" && up.type === "video" && down.media &&
+      frameRefIndexes(up).length < 2 && up.refs.indexOf(down.id) < 0){
+    var role = frameRefIndexes(up).length === 0 ? "首帧" : "尾帧";
+    if (addRef(up, down.id)){
+      toast("已连入作" + role + "（@" + up.refs.length + "）");
+      return up;
+    }
+    return null;
+  }
+  return addRef(down, up.id) ? down : null;
+}
+/* 修复旧数据：视频已有首帧、另一张有媒体的图片却连成视频下游时，
+   自动改作尾帧（截图里尾帧未连就是这种）。只修恰好一个候选的情况。 */
+function repairTailFrameLinks(){
+  var changed = false;
+  (state.workflows || []).forEach(function(wf){
+    var nodes = wf.nodes || [], byId = {};
+    nodes.forEach(function(n){ byId[n.id] = n; });
+    nodes.forEach(function(v){
+      if (v.type !== "video") return;
+      var imgRefs = (v.refs || []).filter(function(id){ return byId[id] && byId[id].type === "image"; });
+      if (imgRefs.length !== 1) return;
+      var cands = nodes.filter(function(n){
+        return n.type === "image" && n.media && (n.refs || []).indexOf(v.id) >= 0 &&
+               v.refs.indexOf(n.id) < 0;
+      });
+      if (cands.length !== 1) return;
+      var img = cands[0], k = img.refs.indexOf(v.id) + 1;
+      img.refs = img.refs.filter(function(r){ return r !== v.id; });
+      ensurePrompt(img);
+      promptSegLists(img).forEach(function(segs){
+        segs.forEach(function(seg){
+          if (seg.t === "text")
+            seg.v = seg.v.replace(new RegExp("@" + k + "(?!\\d)\\s?"), "");
+        });
+      });
+      syncPrompt(img);
+      v.refs.push(img.id);
+      ensurePrompt(v);
+      var vsegs = v.promptMode === "free" ? v.free : promptStore(v).other;
+      var cur = segsText(vsegs);
+      vsegs.push({ t: "text", v: (cur ? " " : "") + "@" + v.refs.length + " " });
+      syncPrompt(v);
+      changed = true;
+      logEvent("info", "节点", "尾帧连线已修复：「" + img.title + "」改作「" + v.title + "」尾帧");
+    });
+  });
+  return changed;
+}
 function invalidTokens(n){
   var bad = [], re = /@(\d+)/g, m;
   while ((m = re.exec(n.prompt)) !== null){
@@ -599,9 +768,10 @@ function promptForApi(n){
 
 
 /* ============ 结构化提示词 + 自由写双模式 ============
-   图片五框：主体/场景/风格/时间/其他要求，拼接 时间→主体→场景→风格→其他要求。
-   视频五框：主体→动作→切镜头→效果→其他要求，拼接同序：
-   先定谁、再定做什么、然后镜头怎么拍/怎么切、最后画面效果，符合生成模型理解顺序。
+   图片：主体/场景/风格/时间/保留什么/改变什么/其他要求，
+     拼接 时间→主体→场景→风格；保留：…；改变：…，其他要求。
+   视频：主体→动作→切镜头→效果；保留：…；改变：…，其他要求。
+   「保留什么/改变什么」图生图、引用参考时最有用（文生图可空，不拼进提示词）。
    双模式：结构化=分框+选项标签；自由写=单个大框自由打字，也能插入选项标签。
    选项词是不可编辑 chip（像抖音话题）。模式按节点记住，新建节点用上次模式。 */
 var PF_FIELDS = [
@@ -609,19 +779,23 @@ var PF_FIELDS = [
   { key: "scene", label: "场景", ph: "在哪：自然、建筑、天气" },
   { key: "style", label: "风格", ph: "画面风格、色调、光源、景别…" },
   { key: "time", label: "时间", ph: "年代、季节、时刻" },
+  { key: "keep", label: "保留什么", ph: "参考图里不变的：主体、脸、服装、构图…（文生图可空）" },
+  { key: "change", label: "改变什么", ph: "要改的：换背景、换服装、换表情…（文生图可空）" },
   { key: "other", label: "其他要求", ph: "自由补充，输入 @ 引用图片" }
 ];
-var PF_ORDER = ["time", "subject", "scene", "style", "other"];
+var PF_ORDER = ["time", "subject", "scene", "style", "other", "keep", "change"];
 var VID_FIELDS = [
   { key: "v_subject", label: "主体", ph: "谁/什么在画面里：人物、生物或物品" },
   { key: "v_action", label: "动作", ph: "主体做什么：动作、速度、表情变化" },
   { key: "v_camera", label: "切镜头", ph: "镜头怎么拍/怎么切：景别、运镜、切镜方式" },
   { key: "v_effect", label: "效果", ph: "画面效果：风格、光影、氛围、特效" },
+  { key: "keep", label: "保留什么", ph: "参考里不变的：主体、服装、场景、画风…（文生视频可空）" },
+  { key: "change", label: "改变什么", ph: "要改的：换背景、换动作、换季节…（文生视频可空）" },
   { key: "other", label: "其他要求", ph: "台词、声音、负面要求，输入 @ 引用图片/视频" }
 ];
-var VID_ORDER = ["v_subject", "v_action", "v_camera", "v_effect", "other"];
-function pfEmpty(){ return { subject: [], scene: [], style: [], time: [], other: [] }; }
-function vfEmpty(){ return { v_subject: [], v_action: [], v_camera: [], v_effect: [], other: [] }; }
+var VID_ORDER = ["v_subject", "v_action", "v_camera", "v_effect", "other", "keep", "change"];
+function pfEmpty(){ return { subject: [], scene: [], style: [], time: [], keep: [], change: [], other: [] }; }
+function vfEmpty(){ return { v_subject: [], v_action: [], v_camera: [], v_effect: [], keep: [], change: [], other: [] }; }
 function promptFieldsOf(n){ return n.type === "video" ? VID_FIELDS : PF_FIELDS; }
 function promptOrderFields(n){ return n.type === "video" ? VID_ORDER : PF_ORDER; }
 function promptStore(n){ return n.type === "video" ? n.vf : n.pf; }
@@ -655,9 +829,37 @@ function syncPrompt(n){
   if (n.promptMode === "free"){ n.prompt = segsText(n.free); return n.prompt; }
   var store = promptStore(n);
   if (!store) return n.prompt;
-  n.prompt = promptOrderFields(n).map(function(k){ return segsText(store[k]); })
-    .filter(Boolean).join("，");
+  /* 保留/改变带前缀拼入：…；保留：主体不变；改变：换成街道背景，…（空则不拼） */
+  var out = "", prevKey = "";
+  promptOrderFields(n).forEach(function(k){
+    var v = segsText(store[k]);
+    if (!v) return;
+    if (k === "keep") v = "保留：" + v;
+    if (k === "change") v = "改变：" + v;
+    if (out) out += (k === "keep" || k === "change" ||
+      prevKey === "keep" || prevKey === "change") ? "；" : "，";
+    out += v; prevKey = k;
+  });
+  n.prompt = out;
   return n.prompt;
+}
+/* 从整句里拆「保留：…；改变：…」回两框（自由写→结构化、Agent 建节点用） */
+function parseKeepChange(text){
+  var t = String(text || "");
+  var keep = "", change = "";
+  var km = t.match(/保留\s*[：:]?\s*([^；;。\n]+?)(?=[，,]\s*(?:改变|改成|换成|生成|比例|\d+\s*[:：])|[；;。\n]|$)/);
+  if (km) keep = km[1].replace(/[，,]\s*$/, "").trim();
+  var cm = t.match(/(?:改变|改成|换成)\s*[：:]?\s*([^；;。\n]+?)(?=[，,]\s*(?:保留|生成|比例|\d+\s*[:：]|\d+\s*秒)|[；;。\n]|$)/);
+  if (cm) change = cm[1].replace(/[，,]\s*$/, "").trim();
+  return { keep: keep, change: change };
+}
+function setKeepChange(n, keep, change){
+  ensurePrompt(n);
+  var store = promptStore(n);
+  if (!store) return;
+  if (keep) store.keep = [{ t: "text", v: keep }];
+  if (change) store.change = [{ t: "text", v: change }];
+  syncPrompt(n);
 }
 function syncPromptFromPf(n){ return syncPrompt(n); }
 function setPromptMode(n, mode){
@@ -671,7 +873,14 @@ function setPromptMode(n, mode){
   } else {
     var text = segsText(n.free) || n.prompt || "";
     var store = n.type === "video" ? vfEmpty() : pfEmpty();
-    if (text) store.other = [{ t: "text", v: text }];
+    /* 「保留：…；改变：…」拆回两框，其余全文进其他要求，不丢字 */
+    var kc = parseKeepChange(text);
+    if (kc.keep) store.keep = [{ t: "text", v: kc.keep }];
+    if (kc.change) store.change = [{ t: "text", v: kc.change }];
+    var rest = text.replace(/保留\s*[：:]?\s*[^；;。\n]+[；;。]?/, "")
+                   .replace(/(?:改变|改成|换成)\s*[：:]?\s*[^；;。\n]+[；;。]?/, "")
+                   .replace(/^[，,；;。\s]+|[，,；;。\s]+$/g, "").trim();
+    if (rest) store.other = [{ t: "text", v: rest }];
     if (n.type === "video") n.vf = store; else n.pf = store;
     n.promptMode = "struct";
     toast("已切到结构化：全文放在「其他要求」，可再拆到各框");
@@ -759,6 +968,18 @@ function serializePField(el){
   return merged.filter(function(s){ return s.v !== ""; });
 }
 var PROMPT_OPTIONS = {
+  keep: [
+    { name: "保留", subs: [
+      { name: "主体", words: ["主体不变","脸不变","五官不变","发型不变","服装不变","姿势不变","表情不变"] },
+      { name: "画面", words: ["构图不变","背景不变","场景不变","画风不变","色调不变","光线不变","比例不变"] }
+    ]}
+  ],
+  change: [
+    { name: "改变", subs: [
+      { name: "换什么", words: ["换背景","换服装","换发型","换表情","换动作","换季节","换时间","换场景","换画风","换色调"] },
+      { name: "改成", words: ["改成白天","改成夜晚","改成冬天","改成夏天","改成写实风","改成动画风"] }
+    ]}
+  ],
   time: [
     { name: "年代", subs: [{ name: "年代", words: ["现代","近代","古代","唐朝","宋朝","明朝","清朝","民国","80年代","90年代","未来"] }] },
     { name: "季节", subs: [{ name: "季节", words: ["春天","夏天","秋天","冬天"] }] },
@@ -1032,7 +1253,7 @@ function editorHtml(n){
     return '<div class="seg fxbar' + (cls ? " " + cls : "") + '" data-fxkey="seg-' + param + '" role="group">' + values.map(function(v){
       return '<button data-seg="' + param + '" data-value="' + v + '" class="' +
         (current === v ? "on" : "") + '" aria-pressed="' + (current === v) + '">' +
-        (v === "adaptive" ? "自适应" : v) + '</button>';
+        (v === "adaptive" ? "自适应" : esc(v)) + '</button>';
     }).join("") + '</div>';
   }
   var roles = refRoles(n);
@@ -1040,7 +1261,7 @@ function editorHtml(n){
     var u = nodeById(id);
     if (!u) return "";
     var thumb = u.media && u.type === "image"
-      ? '<img src="' + u.media + '" alt="">'
+      ? '<img src="' + mediaSrc(u.media) + '" alt="">'
       : '<span class="rv">' + icon(u.type) + '</span>';
     return '<span class="refchip">' + thumb + '<b>@' + (i+1) + '</b>' +
       '<span class="rtitle">' + esc(u.title) + '</span>' +
@@ -1054,6 +1275,11 @@ function editorHtml(n){
     else if (imgCount > 2) frameHint = '<div class="framehint">' + icon("info") + '<span>' + imgCount + ' 张图 · 全部作为参考图</span></div>';
   }
   var videoParams = "";
+  if (n.type === "image"){
+    if (IMG_RES.indexOf(n.resolution) < 0) n.resolution = rememberedRes("image");
+    videoParams = '<div class="paramrow"><span class="plabel">清晰度</span>' +
+      segHtml("resolution", IMG_RES, n.resolution, "seg-res") + '</div>';
+  }
   if (n.type === "video"){
     videoParams =
       '<div class="paramrow"><span class="plabel">清晰度</span>' + segHtml("resolution", ["480p","720p","1080p"], n.resolution, "seg-res") + '</div>' +
@@ -1116,13 +1342,13 @@ function renderNode(n, force){
     var kids = state.nodes.filter(function(k){ return k.layerId === n.id; });
     var firstMedia = null;
     kids.forEach(function(k){ if (!firstMedia && k.media && k.type === "image") firstMedia = k; });
-    mediaHtml = (firstMedia ? '<img src="' + firstMedia.media + '" alt="">' : '') +
+    mediaHtml = (firstMedia ? '<img src="' + mediaSrc(firstMedia.media) + '" alt="">' : '') +
       '<div class="groupover"><div class="groupcount">' + kids.length + ' 个节点</div>' +
       '<div class="grouphint">双击进入子层</div></div>';
   } else if (n.media){
     mediaHtml = n.type === "image"
-      ? '<img loading="lazy" decoding="async" src="' + n.media + '" alt="' + esc(n.title) + '" draggable="false">'
-      : '<video src="' + n.media + '" controls playsinline preload="metadata"></video>';
+      ? '<img loading="lazy" decoding="async" src="' + mediaSrc(n.media) + '" alt="' + esc(n.title) + '" draggable="false">'
+      : '<video src="' + mediaSrc(n.media) + '" controls playsinline preload="metadata"></video>';
   } else {
     mediaHtml = '<div class="empty"><div class="big">' + icon(n.type) + '</div>' +
       '<div class="emptytitle">尚未生成</div><div class="emptyhint">点摘要编辑提示词，或直接上传</div>' +
@@ -1386,7 +1612,7 @@ function drawEdges(){
       var u = nodeById(upId);
       if (!u) return;
       var sel = selectedEdge && selectedEdge.from === upId && selectedEdge.to === n.id;
-      html += '<path data-edge-from="' + upId + '" data-edge-to="' + n.id + '" class="' + (sel ? "sel" : "") +
+      html += '<path data-edge-from="' + esc(upId) + '" data-edge-to="' + esc(n.id) + '" class="' + (sel ? "sel" : "") +
         '" d="' + edgePath(nodeAnchor(u, "out"), nodeAnchor(n, "in")) + '"/>';
     });
   });
@@ -1508,6 +1734,7 @@ function bindEditorEvents(){
     if (seg){
       n[seg.dataset.seg] = seg.dataset.value;
       if (seg.dataset.seg === "ratio") rememberRatio(n);
+      if (seg.dataset.seg === "resolution") rememberRes(n);
       renderEditor(); renderNode(n); save();
       return;
     }
@@ -1549,6 +1776,7 @@ function bindEditorEvents(){
       state.settings.providerActive[n.type] = e.target.value; /* 记住上次选择 */
       settingsUiDirty = true;
       renderEditor(); save(); updateModelPill();
+      scheduleAutoDetect(n.type); /* 节点里切厂商自动检测 */
       return;
     }
     if (e.target.matches("[data-model-select]")){
@@ -1563,14 +1791,18 @@ function bindEditorEvents(){
       }
       n.modelOverride = mv;
       var mm = findProviderModel(n.type, providerIdFor(n.type, n), mv);
-      if (mm && mm.res && n.type === "video") n.resolution = mm.res;
+      /* 切模型不改画质记忆；模型不支持当前画质才就近降当前节点并提示 */
+      var clamped = clampResForModel(n.type, mv, n.resolution);
+      if (clamped){ toast("该模型最高 " + clamped + "，本节点已降档（默认画质记忆不变）"); n.resolution = clamped; }
       if (mm && mm.warn) toast("「" + mm.label + "」" + mm.warn + "，没开通生成会报错");
       renderEditor(); renderNode(n); save(); updateModelPill();
+      scheduleAutoDetect(n.type); /* 节点里切模型自动检测 */
       return;
     }
     if (e.target.matches("[data-model-override]")){
       n.modelOverride = e.target.value.trim();
       save(); updateModelPill();
+      scheduleAutoDetect(n.type);
       return;
     }
     var p = e.target.dataset && e.target.dataset.param;
@@ -1579,6 +1811,7 @@ function bindEditorEvents(){
     else if (p === "genAudio") n.genAudio = e.target.checked;
     else n[p] = e.target.value;
     if (p === "ratio") rememberRatio(n);
+    if (p === "resolution") rememberRes(n);
     renderEditor(); renderNode(n); save();
   });
   root.addEventListener("click", function(e){ var n = editorNode(); if (!n) return;
@@ -1761,6 +1994,19 @@ function startNodeDrag(e, n){
     var w = screenToWorld(ev.clientX, ev.clientY);
     var dx = w.x - start.x, dy = w.y - start.y;
     if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    /* 钳制：拖动中节点不进工具栏/品牌/面板遮挡区（按整组包围盒算） */
+    var ins = safeInsets(), v = state.view;
+    var minOx = Math.min.apply(null, orig.map(function(o){ return o.x; }));
+    var minOy = Math.min.apply(null, orig.map(function(o){ return o.y; }));
+    var maxOx = Math.max.apply(null, orig.map(function(o){ return o.x; })) + nodeW();
+    var maxOy = Math.max.apply(null, orig.map(function(o){
+      var el = nodeEls[o.n.id]; return o.y + (el ? el.offsetHeight : 240); }));
+    var loX = (ins.left - v.x) / v.scale - minOx;
+    var hiX = (canvasEl.clientWidth - ins.right - v.x) / v.scale - maxOx;
+    var loY = (ins.top - v.y) / v.scale - minOy;
+    var hiY = (canvasEl.clientHeight - ins.bottom - v.y) / v.scale - maxOy;
+    dx = hiX >= loX ? Math.max(loX, Math.min(hiX, dx)) : Math.max(loX, dx);
+    dy = hiY >= loY ? Math.max(loY, Math.min(hiY, dy)) : Math.max(loY, dy);
     orig.forEach(function(o){
       o.n.x = o.x + dx; o.n.y = o.y + dy;
       var el = nodeEls[o.n.id];
@@ -1793,8 +2039,8 @@ function startHandleDrag(e, n, side){
     var target = nodeEl ? nodeById(nodeEl.dataset.id) : null;
     if (target && target.id !== n.id){
       snapshot();
-      var ok = side === "out" ? addRef(target, n.id) : addRef(n, target.id);
-      if (ok){ (side === "out" ? target : n).expanded = true; }
+      var host = side === "out" ? smartConnect(target, n) : smartConnect(n, target);
+      if (host){ host.expanded = true; }
       renderAll(); save();
       return;
     }
@@ -1908,9 +2154,11 @@ function maybeOpenPicker(n, ta){
 }
 function openPickerItems(n, ta, kw){
   var wasOpen = picker.open;
-  picker.items = layerNodes().filter(function(u){
-    return u.id !== n.id && u.type !== "group" && n.refs.indexOf(u.id) < 0 && (!kw || u.title.indexOf(kw) >= 0);
-  });
+  /* 全部可引用节点都列出：已引用的标注编号、可再次插入，不要误报没有 */
+  var all = layerNodes().filter(function(u){
+    return u.id !== n.id && u.type !== "group"; });
+  picker.items = all.filter(function(u){
+    return !kw || u.title.indexOf(kw) >= 0; });
   picker.hl = 0;
   var box = document.getElementById("atpicker");
   var rect = ta.getBoundingClientRect();
@@ -1919,13 +2167,19 @@ function openPickerItems(n, ta, kw){
   box.style.transform = ps === 1 ? "" : "scale(" + ps + ")";
   var html = picker.items.map(function(u, i){
     var thumb = u.media && u.type === "image"
-      ? '<img src="' + u.media + '" alt="">'
+      ? '<img src="' + mediaSrc(u.media) + '" alt="">'
       : '<span class="rv">' + icon(u.type) + '</span>';
+    var refIdx = n.refs.indexOf(u.id);
+    var meta = refIdx >= 0 ? "已引用 @" + (refIdx + 1) + " · 点击再次插入编号"
+      : (u.media ? (u.confirmed ? "已定版" : "未定版") : "空节点");
     return '<button data-pick="' + u.id + '" class="' + (i === picker.hl ? "hl" : "") + '">' + thumb +
       '<span class="ptitle">' + esc(u.title) + '</span><span class="pmeta">' +
-      (u.media ? (u.confirmed ? "已定版" : "未定版") : "空节点") + '</span></button>';
+      meta + '</span></button>';
   }).join("");
-  if (!picker.items.length) html = '<div class="none">画布上没有可引用的节点，先新建或上传一个。</div>';
+  if (!picker.items.length)
+    html = '<div class="none">' + (all.length
+      ? "没有匹配「" + esc(kw) + "」的节点，删掉关键词看全部。"
+      : "画布上没有可引用的节点，先新建或上传一个。") + '</div>';
   html += '<button data-pick="__upload" class="up">' + icon("upload") + '<span>上传图片/视频并引用</span></button>';
   box.innerHTML = html;
   box.style.display = "block";
@@ -1965,8 +2219,10 @@ function insertRef(n, ta, upId){
       break;
     }
     segs = segs.filter(function(x){ return x.v !== ""; });
-    n.refs.push(upId);
-    var token = "@" + n.refs.length;
+    /* 已引用的再次插入原编号，不重复连线 */
+    var existIdx = n.refs.indexOf(upId);
+    if (existIdx < 0) n.refs.push(upId);
+    var token = "@" + (existIdx >= 0 ? existIdx + 1 : n.refs.length);
     segs.push({ t: "text", v: (segsText(segs) ? " " : "") + token + " " });
     if (fieldEl.hasAttribute("data-free")) n.free = segs;
     else promptStore(n)[fieldEl.dataset.pfield] = segs;
@@ -1975,7 +2231,13 @@ function insertRef(n, ta, upId){
     renderAll(n.id); save(); focusPrompt(n);
     return;
   }
-  if (addRef(n, upId)) renderAll(n.id);
+  var existIdx2 = n.refs.indexOf(upId);
+  if (existIdx2 >= 0){
+    ensurePrompt(n);
+    var segs2 = n.promptMode === "free" ? n.free : promptStore(n).other;
+    segs2.push({ t: "text", v: (segsText(segs2) ? " " : "") + "@" + (existIdx2 + 1) + " " });
+    syncPrompt(n); renderAll(n.id);
+  } else if (addRef(n, upId)) renderAll(n.id);
   closePicker();
   save(); focusPrompt(n);
 }
@@ -2170,7 +2432,9 @@ function shrinkImage(dataUrl){
   });
 }
 function handleFiles(files, atWorld){
-  var list = Array.prototype.slice.call(files || []);
+  var list = Array.prototype.slice.call(files || []).slice(0, 20);
+  var totalSize = list.reduce(function(a,f){ return a + (f.size || 0); }, 0);
+  if (totalSize > 100 * 1024 * 1024){ toast("一次上传总大小超过 100MB，已拒绝", true); return; }
   if (!list.length) return;
   var target = uploadTargetNode; uploadTargetNode = null;
   var refFor = pickerUploadFor; pickerUploadFor = null;
@@ -2182,6 +2446,9 @@ function handleFiles(files, atWorld){
       var isImg = file.type.indexOf("image/") === 0;
       var isVid = file.type.indexOf("video/") === 0;
       if (!isImg && !isVid){ toast("不支持的文件：" + file.name + "（只收图片和视频）", true); return; }
+      if (file.type === "image/svg+xml"){ toast("SVG 可能含脚本，已拒绝上传：" + file.name + "，请转成 PNG/JPG", true); return; }
+      if (isImg && file.size > 25 * 1024 * 1024){
+        toast("图片「" + file.name + "」超过 25MB，已跳过。", true); return; }
       if (isVid && file.size > 40 * 1024 * 1024){
         toast("视频「" + file.name + "」超过 40MB，浏览器本地存不下这么大，已跳过。", true); return;
       }
@@ -2372,6 +2639,7 @@ function writeBlobToSaveDir(blob, name){
 /* 统一保存入口：有目录且可写就写目录，否则回退浏览器下载。
    返回 Promise<{where:"dir"|"download", name}> */
 function saveBlob(blob, name, fromGesture){
+  name = safeFileName(name);
   if (!saveDirHandle){
     downloadBlob(blob, name);
     return Promise.resolve({ where: "download", name: name });
@@ -2417,7 +2685,7 @@ function autoSaveGenerated(n){
     blob = String(n.media).indexOf("data:") === 0 ? dataUrlToBlob(n.media) : null;
   } catch(e){ blob = null; }
   var getBlob = blob ? Promise.resolve(blob)
-    : fetch(mediaProxyUrl(n.media) || n.media).then(function(r){
+    : fetch(mediaProxyUrl(n.media) || n.media, mediaProxyUrl(n.media) ? {headers:{"X-Nodal-Client":"1"}} : undefined).then(function(r){
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.blob();
       });
@@ -2447,7 +2715,7 @@ function downloadMedia(n){
     return;
   }
   var via = mediaProxyUrl(n.media);
-  fetch(via || n.media).then(function(r){
+  fetch(via || n.media, via ? {headers:{"X-Nodal-Client":"1"}} : undefined).then(function(r){
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.blob();
   }).then(function(blob){
@@ -2456,13 +2724,13 @@ function downloadMedia(n){
     if (r.where === "dir") toast("已保存到「" + saveDirName + "/" + r.name + "」");
   }).catch(function(){
     if (saveDirHandle) toast("下载媒体失败，临时链接可能已过期", true);
-    else window.open(n.media, "_blank");
+    else { var sm = safeMediaUrl(n.media); if (sm) window.open(sm, "_blank", "noopener,noreferrer"); }
   });
 }
 function downloadBlob(blob, name){
   var url = URL.createObjectURL(blob);
   var a = document.createElement("a");
-  a.href = url; a.download = name;
+  a.href = url; a.download = safeFileName(name);
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
 }
@@ -2483,6 +2751,8 @@ var PROVIDERS = {
                  { id:"doubao-seedance-1-0-pro-fast-251015", label:"Seedance 1.0 pro fast", res:"720p", warn:"即将下线，已开通可先用" },
                  { id:"doubao-seedance-1-0-pro-250528", label:"Seedance 1.0 pro", res:"720p", warn:"即将下线" },
                  { id:"doubao-seedance-1-5-pro-251215", label:"Seedance 1.5 pro", res:"720p", warn:"需在方舟开通" },
+                 { id:"doubao-seedance-2-5-flash-261115", label:"Seedance 2.5 Flash", res:"720p", warn:"需预留金开通" },
+                 { id:"doubao-seedance-2-5-260628", label:"Seedance 2.5", res:"720p", warn:"需预留金开通" },
                  { id:"doubao-seedance-2-6-flash-261215", label:"Seedance 2.6 Flash", price:0.60, res:"720p", warn:"需预留金开通" },
                  { id:"doubao-seedance-2-6-261215", label:"Seedance 2.6 主力", price:1.51, res:"720p", warn:"需预留金开通" }
                ],
@@ -2655,6 +2925,7 @@ function normalizeSettings(raw){
   /* 性能：玻璃默认改流畅（一次性迁移，之后用户在设置里切完整不再被改回） */
   if (!s.glassSmoothV1){ s.glassMode = "smooth"; s.glassSmoothV1 = true; }
   if (!s.modelAvailability || typeof s.modelAvailability !== "object") s.modelAvailability = {};
+  if (!Array.isArray(s.proxyAllowHosts)) s.proxyAllowHosts = [];
   if (!Array.isArray(s.modelPresets)) s.modelPresets = [
     { name: "学习 Seedance 2.0 mini", kind: "video", model: "doubao-seedance-2-0-mini-260615", price: 0.23 },
     { name: "定版 Seedance 2.6 Flash", kind: "video", model: "doubao-seedance-2-6-flash-261215", price: 0.60 },
@@ -2699,21 +2970,19 @@ function findProviderModel(kind, id, modelId){
 }
 /* ===== 能用模型检测：用 Key 请求厂商模型列表，只把能真正调用的放进选项 =====
    方舟 GET /api/v3/models 返回「全部可见模型」，列出≠已开通（官方文档口径）。
-   判定依据（按优先级）：
-   1) 响应行 api_supported 里对应 API 的启用状态：启用=能用，未启用=不能用；
-   2) status 生命周期：Published/Retiring 可调用，其他状态不能用；
-   3) api_supported 结构识别不了时，用无费用探针兜底：故意无效参数请求，
-      报 ModelNotOpen/未开通=不能用，报其他参数错误=已开通（参数在开通校验之后被拒），
-      探针参数故意不合法，绝不真生成、绝不扣费；
-   4) 非方舟厂商（OpenAI 兼容/万相）列表接口通常只回可用模型，无 api_supported 时按列出=能用。
-   缓存 v2：{v:2, ids:[能用 id], allIds:[全部可见 id], labels:{id:名称}, at, method}，不含 Key。
-   旧版缓存（只按列出标记）口径是错的，直接作废、要求重新检测。
+   判定依据：方舟以无费用探针为准。api_supported 只是模型支持哪些 API，
+   启用≠账号开通（实测标「能用」却生成报 ModelNotOpen），只作参考、不作判定。
+   每个目录模型都探针：故意无效参数请求，报 ModelNotOpen=不能用，
+   报参数错误=已开通（参数在开通校验之后被拒），绝不真生成、绝不扣费。
+   非方舟厂商列表接口通常只回可用模型，按列出=能用。
+   缓存 v3：{v:3, ids:[探针确认能用], blocked:[确认不能用], probe:{id:结果}, allIds, labels, at, method}，不含 Key。
+   旧缓存（api_supported 口径）作废、要求重新检测。
    file:// 直连会被 CORS 拦，经本地代理（localhost）打开时 cfgBase 自动走 /ark 代理可读响应。 */
 function availKey(kind, id){ return kind + ":" + id; }
 function getAvailability(kind, id){
   var a = state.settings.modelAvailability || {};
   var e = a[availKey(kind, id)] || null;
-  return (e && e.v === 2 && Array.isArray(e.ids)) ? e : null;
+  return (e && e.v === 3 && Array.isArray(e.ids)) ? e : null;
 }
 function normalizeModelId(id){
   var v = String(id || "").trim().toLowerCase().replace(/[._\s]+/g, "-");
@@ -2724,8 +2993,24 @@ function modelOpened(kind, id, modelId){
   var entry = getAvailability(kind, id);
   if (!entry) return null; /* 未检测（或旧缓存作废） */
   var want = normalizeModelId(modelId);
+  if ((entry.blocked || []).some(function(x){ return normalizeModelId(x) === want; })) return false;
   if (entry.ids.some(function(x){ return normalizeModelId(x) === want; })) return true;
   return false; /* 检测过且不在能用名单里 = 不能用（包括根本没列出的） */
+}
+/* 生成撞 ModelNotOpen：该模型立即标记不能用、从选项移除（不再标能用） */
+function markModelBlocked(kind, id, modelId){
+  if (!modelId) return;
+  if (!state.settings.modelAvailability) state.settings.modelAvailability = {};
+  var key = availKey(kind, id);
+  var e = getAvailability(kind, id) ||
+    { v: 3, ids: [], blocked: [], probe: {}, allIds: [], labels: {}, at: Date.now(), method: "生成报错" };
+  var want = normalizeModelId(modelId);
+  e.ids = e.ids.filter(function(x){ return normalizeModelId(x) !== want; });
+  e.blocked = e.blocked || [];
+  if (!e.blocked.some(function(x){ return normalizeModelId(x) === want; })) e.blocked.push(modelId);
+  e.probe = e.probe || {}; e.probe[modelId] = false;
+  state.settings.modelAvailability[key] = e;
+  save();
 }
 function detectedExtraModels(kind, id){
   var entry = getAvailability(kind, id);
@@ -2873,10 +3158,12 @@ function classifyProbeResult(status, text){
   if (/ModelNotOpen|has not activated|not activated|未开通|未激活|not opened/i.test(t))
     return false;
   if (status === 401 || status === 403) return "auth";
-  if (/ModelNotFound|model not found|模型不存在/i.test(t)) return false;
+  if (/ModelNotFound|InvalidEndpointOrModel|model not found|模型不存在|endpoint.*not found/i.test(t)) return false;
   if (status >= 200 && status < 300) return true;
-  if (status === 400 || status === 404 || status === 422)
-    return true; /* 过了开通校验、死在参数上 = 已开通 */
+  /* 只有明确的参数错误才算已开通（过了开通校验、死在参数上）；
+     泛化 404 不算，避免把不存在/未开通误标能用 */
+  if (/InvalidParameter|invalid parameter|parameter.*invalid|参数.*(错误|不合法|无效)|missing.*(parameter|field)|required.*field/i.test(t))
+    return true;
   return null; /* 限流/服务端错误等判断不了 */
 }
 function probeModelUsable(kind, cfg, headers, modelId){
@@ -2888,16 +3175,105 @@ function probeModelUsable(kind, cfg, headers, modelId){
   }); })
   .catch(function(){ return null; });
 }
-function detectModels(kind){
+/* —— 自动检测：打开应用/填改 Key/切厂商/切模型时后台跑，手动按键保留强制重检 ——
+   防抖调度；同一厂商并发合并（在途返回同一 Promise）；
+   缓存 24 小时内且 Key 指纹未变、当前模型已有结论时不重探；
+   自动失败只 toast 提示一次（同类错误本会话不重复刷），成功不打扰。 */
+var MODEL_AVAIL_TTL_MS = 24 * 3600 * 1000;
+var modelDetectInFlight = {}, modelDetectTimers = {}, modelDetectFailNotified = {};
+function keyFingerprint(cfg){
+  var str = [cfg.key || "", cfg.ak || "", cfg.sk || "", cfg.base || ""].join("|");
+  var h = 5381;
+  for (var i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return h.toString(36) + ":" + str.length; /* 只存指纹判 Key 是否变过，不存 Key */
+}
+function availabilityFresh(kind, id, cfg){
+  var e = getAvailability(kind, id);
+  if (!e || Date.now() - e.at > MODEL_AVAIL_TTL_MS) return false;
+  if (e.fp && cfg && e.fp !== keyFingerprint(cfg)) return false; /* 换了 Key 必须重检 */
+  if (cfg && cfg.model){
+    var want = normalizeModelId(cfg.model);
+    var known = (e.ids || []).concat(e.blocked || [], e.allIds || [])
+      .some(function(x){ return normalizeModelId(x) === want; }) ||
+      (e.probe && Object.keys(e.probe).some(function(x){
+        return normalizeModelId(x) === want; }));
+    if (!known) return false; /* 切到缓存里没结论的模型，补检一次 */
+  }
+  return true;
+}
+function setModelDetectingUI(kind){
+  var busy = Object.keys(modelDetectInFlight).some(function(k){
+    return k.indexOf(kind + ":") === 0; });
+  document.querySelectorAll('[data-modeldetect="' + kind + '"]').forEach(function(b){
+    b.disabled = busy;
+    b.textContent = busy ? "检测中…" : "检测已开通模型";
+  });
+  if (busy) document.querySelectorAll('[data-modeldetectresult="' + kind + '"]')
+    .forEach(function(box){
+      if (!box.textContent) { box.className = "testline ok";
+        box.textContent = "正在后台检测能用的模型…"; } });
+}
+function autoDetectFailOnce(kind, msg){
+  var sig = kind + ":" + msg;
+  if (modelDetectFailNotified[sig]) return;
+  modelDetectFailNotified[sig] = true;
+  toast("模型自动检测失败：" + msg + "（点「检测已开通模型」可手动重试）", true);
+}
+function scheduleAutoDetect(kind, delay){
+  if (modelDetectTimers[kind]) clearTimeout(modelDetectTimers[kind]);
+  modelDetectTimers[kind] = setTimeout(function(){
+    modelDetectTimers[kind] = null;
+    detectModels(kind, { auto: true });
+  }, delay == null ? 800 : delay);
+}
+function scheduleAutoDetectAll(delay){
+  ["video", "image", "text"].forEach(function(kind, i){
+    scheduleAutoDetect(kind, (delay == null ? 600 : delay) + i * 500);
+  });
+}
+function detectModels(kind, opts){
+  opts = opts || {};
   var cfg = providerCfgFor(kind);
+  var flightKey = kind + ":" + cfg._id;
+  if (modelDetectInFlight[flightKey]) return modelDetectInFlight[flightKey]; /* 并发合并 */
+  if (!opts.force && availabilityFresh(kind, cfg._id, cfg))
+    return Promise.resolve(true); /* 缓存没过期不重探 */
+  var p = Promise.resolve(detectModelsRun(kind, opts, cfg)).then(function(r){
+    delete modelDetectInFlight[flightKey]; setModelDetectingUI(kind); return r;
+  }, function(err){
+    delete modelDetectInFlight[flightKey]; setModelDetectingUI(kind); throw err;
+  });
+  modelDetectInFlight[flightKey] = p;
+  setModelDetectingUI(kind);
+  return p;
+}
+function detectModelsRun(kind, opts, cfg){
+  var auto = !!opts.auto;
   function show(ok, msg){ document.querySelectorAll('[data-modeldetectresult="' + kind + '"]')
     .forEach(function(box){ box.className = "testline " + (ok ? "ok" : "bad"); box.textContent = msg; }); }
-  if (providerKeyMissing(cfg)){ show(false, "先填 Key 再检测能用的模型。"); return Promise.resolve(false); }
+  function fail(msg, shortMsg){
+    show(false, msg);
+    if (auto) autoDetectFailOnce(kind, shortMsg || msg);
+    return false;
+  }
+  if (providerKeyMissing(cfg)){
+    if (auto) return Promise.resolve(false); /* 没填 Key 自动检测静默跳过 */
+    show(false, "先填 Key 再检测能用的模型。"); return Promise.resolve(false);
+  }
+  if (!auto) confirmCustomProxyHost(cfg); /* 自动检测绝不弹确认框 */
+  else if (typeof isLocalProxyPage === "function" && isLocalProxyPage()){
+    var host0 = "";
+    try { host0 = new URL(String(cfg.base || "")).hostname.toLowerCase(); } catch(e){}
+    if (host0 && typeof proxyHostAllowed === "function" && !proxyHostAllowed(host0)){
+      logEvent("info", "API", "自动检测跳过：自定义域名 " + host0 + " 未放行代理");
+      return Promise.resolve(false);
+    }
+  }
   var url = null;
   if (cfg._id === "ark" || cfg._id === "openai" || cfg._id === "deepseek") url = cfgBase(cfg) + "/models";
-  else if (cfg._id === "wan") url = "https://dashscope.aliyuncs.com/compatible-mode/v1/models";
+  else if (cfg._id === "wan") url = proxyUrlFor("https://dashscope.aliyuncs.com/compatible-mode/v1/models");
   if (!url){
-    show(false, PROVIDERS[kind][cfg._id].label + " 没有可用的模型列表接口，保留全部目录显示；" +
+    if (!auto) show(false, PROVIDERS[kind][cfg._id].label + " 没有可用的模型列表接口，保留全部目录显示；" +
       "是否开通以该厂商控制台为准。");
     logEvent("warn", "API", "检测能用模型：该厂商无列表接口 " + providerLabel(kind));
     return Promise.resolve(false);
@@ -2911,56 +3287,55 @@ function detectModels(kind){
     return r.text().then(function(text){ return { status: r.status, text: text }; });
   }).then(function(res){
     if (res.status === 401 || res.status === 403){
-      show(false, "检测失败：Key 无效（HTTP " + res.status + "），查 Key 是否填对/已重置。");
       logEvent("error", "API", "检测能用模型 Key 无效 " + providerLabel(kind));
-      return false;
+      return fail("检测失败：Key 无效（HTTP " + res.status + "），查 Key 是否填对/已重置。",
+        "Key 无效（HTTP " + res.status + "）");
     }
     if (res.status === 404 || res.status === 405){
-      show(false, "检测失败：该厂商模型列表接口不支持（HTTP " + res.status + "），保留全部目录显示。");
       logEvent("warn", "API", "检测能用模型接口不支持 " + providerLabel(kind));
-      return false;
+      return fail("检测失败：该厂商模型列表接口不支持（HTTP " + res.status + "），保留全部目录显示。",
+        "模型列表接口不支持（HTTP " + res.status + "）");
     }
     if (res.status < 200 || res.status >= 300){
-      show(false, "检测失败：" + describeHttpError(res.status, res.text));
       logEvent("error", "API", "检测能用模型失败 " + providerLabel(kind) + " HTTP " + res.status);
-      return false;
+      return fail("检测失败：" + describeHttpError(res.status, res.text),
+        "HTTP " + res.status);
     }
     var j = null;
     try { j = JSON.parse(res.text); } catch(e){}
     var rows = (j && (j.data || j.models || j.items)) || [];
     rows = rows.filter(function(m){ return m && (typeof m === "string" || m.id || m.name || m.model); });
     if (!rows.length){
-      show(false, "检测接口返回为空，没法判断哪些能用，保留全部目录显示（不覆盖上次结果）。");
-      return false;
+      return fail("检测接口返回为空，没法判断哪些能用，保留全部目录显示（不覆盖上次结果）。",
+        "接口返回为空");
     }
     var allIds = [], labels = {}, usableIds = [], unknownRows = [];
     rows.forEach(function(m){
       var id = typeof m === "string" ? m : (m.id || m.name || m.model);
       allIds.push(id);
       if (m && typeof m === "object" && m.name && m.name !== id) labels[id] = m.name;
-      var usable = typeof m === "string"
-        ? (cfg._id === "ark" ? null : true)
-        : parseModelRowUsable(kind, cfg._id, m);
+      /* 方舟：api_supported 只作参考，usable 一律等探针确认，这里不预填 */
+      var usable = cfg._id === "ark" ? null
+        : (typeof m === "string" ? true : parseModelRowUsable(kind, cfg._id, m));
       if (usable === true) usableIds.push(id);
       else if (usable === null) unknownRows.push(id);
     });
-    /* 探针兜底：只探目录内模型 + 当前模型（选项真正会用到的），不探全部可见模型 */
+    /* 方舟以探针为准：每个目录模型 + 当前模型逐个探针确认（不探全部可见模型） */
     var catalog = providerModels(kind, cfg._id);
-    var probeTargets = [];
-    if (cfg._id === "ark" && unknownRows.length){
-      var unknownNorm = unknownRows.map(normalizeModelId);
-      catalog.forEach(function(m){
-        if (unknownNorm.indexOf(normalizeModelId(m.id)) >= 0) probeTargets.push(m.id);
-      });
-      if (cfg.model && unknownNorm.indexOf(normalizeModelId(cfg.model)) >= 0 &&
-          probeTargets.indexOf(cfg.model) < 0) probeTargets.push(cfg.model);
+    var probeTargets = [], probeResults = {};
+    if (cfg._id === "ark"){
+      catalog.forEach(function(m){ probeTargets.push(m.id); });
+      if (cfg.model && probeTargets.indexOf(cfg.model) < 0) probeTargets.push(cfg.model);
     }
     var probed = 0;
     function finish(){
       if (!state.settings.modelAvailability) state.settings.modelAvailability = {};
       state.settings.modelAvailability[availKey(kind, cfg._id)] = {
-        v: 2, ids: usableIds, allIds: allIds, labels: labels, at: Date.now(),
-        method: probed ? "api_supported+探针" : "api_supported"
+        v: 3, ids: usableIds, allIds: allIds, labels: labels, at: Date.now(),
+        fp: keyFingerprint(cfg),
+        blocked: probeTargets.filter(function(x){ return probeResults[x] === false; }),
+        probe: probeResults,
+        method: cfg._id === "ark" ? "探针逐个确认" : "模型列表"
       };
       var usable = usableModelList(kind, cfg._id);
       var usableNames = usable.map(function(m){ return m.label; });
@@ -2978,8 +3353,14 @@ function detectModels(kind){
         "：可见 " + allIds.length + " 个，能用 " + usable.length + " 个" +
         (probed ? "（探针 " + probed + " 个）" : "") +
         (switched ? "，当前模型自动切到「" + switched.to.label + "」" : ""));
-      buildSettingsUI(); switchSettingsTab(currentSettingsTab);
-      if (typeof renderEditor === "function") renderEditor();
+      /* 自动检测后台完成不打断输入：设置没开只标脏，编辑窗里正在打字不重渲染 */
+      var settingsOpen = document.getElementById("modalBack") &&
+        document.getElementById("modalBack").classList.contains("open");
+      if (!auto || settingsOpen){ buildSettingsUI(); switchSettingsTab(currentSettingsTab); }
+      else settingsUiDirty = true;
+      var ae = document.activeElement;
+      var typingInEditor = ae && ae.closest && ae.closest("#editorWin");
+      if (typeof renderEditor === "function" && !(auto && typingInEditor)) renderEditor();
       var box2 = null;
       var msg = "检测完成：可见 " + allIds.length + " 个模型，能真正使用的 " +
         usable.length + " 个，选项里只放能用的（+自定义）。\n能用的：" +
@@ -2988,18 +3369,19 @@ function detectModels(kind){
           switched.to.label + "」。" : "");
       document.querySelectorAll('[data-modeldetectresult="' + kind + '"]')
         .forEach(function(b){ b.className = "testline ok"; b.textContent = msg; });
-      toast(switched ? "当前模型不能用，已切到「" + switched.to.label + "」"
-                     : "能用模型检测完成：" + usable.length + " 个");
+      if (switched) toast("当前模型不能用，已自动切到「" + switched.to.label + "」");
+      else if (!auto) toast("能用模型检测完成：" + usable.length + " 个");
       return true;
     }
     if (!probeTargets.length) return finish();
-    show(true, "模型列表没写清开通状态，正在用无费用探针逐个确认 " +
-      probeTargets.length + " 个目录模型（故意无效参数，不生成不扣费）…");
+    show(true, "正在用无费用探针逐个确认 " +
+      probeTargets.length + " 个目录模型是否真开通（故意无效参数，不生成不扣费）…");
     var chain = Promise.resolve();
     probeTargets.forEach(function(mid){
       chain = chain.then(function(){
         return probeModelUsable(kind, cfg, headersRef, mid).then(function(r){
           probed++;
+          probeResults[mid] = r;
           if (r === true && usableIds.indexOf(mid) < 0) usableIds.push(mid);
         });
       });
@@ -3010,6 +3392,7 @@ function detectModels(kind){
       ? "你现在是双击 index.html（file://）打开，浏览器跨域读不到模型列表。" +
         "请双击同文件夹「start-proxy.bat」，在 http://localhost:8765/ 页面里再检测。"
       : "确认本地代理窗口还开着、网络正常，或稍后再试。";
+    if (auto) autoDetectFailOnce(kind, String(err && err.message || err).slice(0, 80));
     show(false, "检测失败：" + (err && err.message ? err.message : err) + "\n" + hint);
     logEvent("error", "API", "检测能用模型失败 " + providerLabel(kind) + "：" +
       String(err && err.message || err).slice(0, 160));
@@ -3054,12 +3437,16 @@ function parseJsonLoose(text, what){
   } catch(e){ throw new Error(what + " JSON 不合法：" + e.message); }
 }
 function mergeExtra(body, cfg, kind){
+  /* 额外参数不得覆盖核心字段（防导入设置改模型/提示词/数量多扣费） */
   var globalExtra = parseJsonLoose(
     kind === "video" ? state.settings.extraParamsVideo :
     kind === "image" ? state.settings.extraParamsImage : state.settings.extraParamsText,
     "额外请求参数");
   var cfgExtra = parseJsonLoose(cfg.extra, "厂商额外参数");
-  return Object.assign(body, globalExtra, cfgExtra);
+  var merged = Object.assign({}, body, stripDangerousKeys(globalExtra), stripDangerousKeys(cfgExtra));
+  ["model","prompt","content","messages","n","duration","seconds"].forEach(function(k){
+    if (k in body) merged[k] = body[k]; });
+  return merged;
 }
 function b64url(str){
   return btoa(unescape(encodeURIComponent(str))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
@@ -3077,10 +3464,34 @@ function klingJwt(ak, sk){
     return data + "." + btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
   });
 }
+var confirmedEndpointHosts = {};
+function validateProviderEndpoint(cfg){
+  var raw = cfg._id === "custom" ? (cfg.submitUrl || cfg.base) : cfg.base;
+  if (!raw) return;
+  var u;
+  try { u = new URL(String(raw)); } catch(e){ throw new Error("厂商地址不合法：" + raw); }
+  var local = /^(localhost|127\.0\.0\.1)$/.test(u.hostname);
+  if (u.protocol !== "https:" && !local)
+    throw new Error("厂商地址必须用 https（本机地址除外），拒绝把 Key 发往明文地址：" + u.host);
+  if (u.username || u.password) throw new Error("厂商地址里不要带账号密码");
+  if (cfg._id !== "custom" && cfg._id !== "openai" && !local &&
+      !proxyHostWhitelisted(u.hostname) && !confirmedEndpointHosts[u.hostname]){
+    if (!window.confirm("「" + PROVIDERS[cfg._kind][cfg._id].label + "」的地址域名是 " + u.hostname +
+        "，不在已知厂商域名里。\n你的 API Key 将发往这个域名，确认它可信吗？"))
+      throw new Error("已取消：未确认的厂商域名 " + u.hostname);
+    confirmedEndpointHosts[u.hostname] = true;
+  }
+}
 function providerHeaders(cfg){
+  validateProviderEndpoint(cfg);
   var extra = {};
   try { extra = Object.assign({}, parseJsonLoose(state.settings.customHeaders, "自定义请求头"),
-    parseJsonLoose(cfg.headers, "厂商请求头")); }
+    parseJsonLoose(cfg.headers, "厂商请求头"));
+    Object.keys(extra).forEach(function(k){
+      if (/^(authorization|x-api-key|content-type|host|cookie|origin|referer)$/i.test(k) ||
+          !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k) || /[\r\n]/.test(String(extra[k])))
+        delete extra[k];
+    }); }
   catch(e){ return Promise.reject(e); }
   var auth = PROVIDERS[cfg._kind][cfg._id].auth;
   if (auth === "jwt"){
@@ -3096,9 +3507,100 @@ function providerHeaders(cfg){
   if (cfg._id === "wan") h["X-DashScope-Async"] = "enable";
   return Promise.resolve(Object.assign(h, extra));
 }
+
+/* —— 通用本地代理：localhost 打开时各厂商请求统一走 /proxy/<域名>/...
+   本地代理（exe / proxy.py）补 CORS 头。已知厂商域名白名单自动放行；
+   自定义 Base 域名必须用户明确确认后才放行（确认记录存设置并向代理注册，
+   代理只接受本机页面 Origin 的注册）。内网/localhost 域名永不代理。 */
+var PROXY_HOST_SUFFIXES = [
+  "volces.com", "deepseek.com", "klingai.com", "aliyuncs.com",
+  "runwayml.com", "lumalabs.ai", "pika.art", "minimaxi.com",
+  "minimax.chat", "openai.com"
+];
+function isLocalProxyPage(){
+  return /^https?:$/.test(location.protocol) &&
+    /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+}
+function hostIsPrivateName(host){
+  host = String(host || "").toLowerCase();
+  if (!host || host === "localhost" || /\.local$/.test(host)) return true;
+  var m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m){
+    var a = +m[1], b = +m[2];
+    return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 169 && b === 254) || a >= 224;
+  }
+  return host.indexOf(":") >= 0; /* IPv6 字面量一律不代理 */
+}
+function proxyHostWhitelisted(host){
+  host = String(host || "").toLowerCase();
+  return PROXY_HOST_SUFFIXES.some(function(suf){
+    return host === suf || host.slice(-(suf.length + 1)) === "." + suf;
+  });
+}
+function proxyHostAllowed(host){
+  host = String(host || "").toLowerCase();
+  if (hostIsPrivateName(host)) return false;
+  if (proxyHostWhitelisted(host)) return true;
+  return (state.settings.proxyAllowHosts || []).indexOf(host) >= 0;
+}
+function proxyUrlFor(url){
+  if (!isLocalProxyPage() || !url) return url;
+  try {
+    var u = new URL(String(url));
+    if (u.protocol !== "https:") return url;
+    if (!proxyHostAllowed(u.hostname)) return url;
+    return location.origin + "/proxy/" + u.hostname + u.pathname + u.search;
+  } catch(e){ return url; }
+}
+function registerProxyHosts(){
+  if (!isLocalProxyPage()) return Promise.resolve(false);
+  var hosts = state.settings.proxyAllowHosts || [];
+  if (!hosts.length) return Promise.resolve(false);
+  return fetch(location.origin + "/__proxy_allow", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Nodal-Allow": "1" },
+    body: JSON.stringify({ hosts: hosts })
+  }).then(function(r){ return r.ok; }).catch(function(){ return false; });
+}
+/* 自定义域名确认闸：测试/检测/生成前调用。白名单与已确认域名直接过；
+   新自定义域名弹确认，确认后存设置并向本地代理注册；拒绝则直连。 */
+function confirmCustomProxyHost(cfg){
+  if (!isLocalProxyPage() || !cfg) return false;
+  var raw = cfg._id === "custom" ? (cfg.submitUrl || cfg.base) : cfg.base;
+  var host = "";
+  try { host = new URL(String(raw || "")).hostname.toLowerCase(); } catch(e){}
+  if (!host || hostIsPrivateName(host) || proxyHostAllowed(host)){
+    registerProxyHosts();
+    return proxyHostAllowed(host);
+  }
+  var ok = window.confirm("这个厂商的域名「" + host + "」不在已知厂商白名单里。\n" +
+    "允许本地代理转发到它吗？转发后浏览器能读到响应（补跨域头），" +
+    "你的 Key 只经本机代理发往该域名。\n取消则直连，可能被跨域拦截。");
+  if (!ok) return false;
+  state.settings.proxyAllowHosts = state.settings.proxyAllowHosts || [];
+  if (state.settings.proxyAllowHosts.indexOf(host) < 0)
+    state.settings.proxyAllowHosts.push(host);
+  save();
+  registerProxyHosts();
+  logEvent("info", "API", "用户确认本地代理转发自定义域名 " + host);
+  return true;
+}
+function proxyRouteHint(cfg){
+  if (!isLocalProxyPage())
+    return "当前是 file:// 直连，厂商响应可能被跨域拦截；用 Nodal.exe（localhost）打开可走本地代理。";
+  var raw = cfg._id === "custom" ? (cfg.submitUrl || cfg.base) : cfg.base;
+  var host = "";
+  try { host = new URL(String(raw || "")).hostname.toLowerCase(); } catch(e){}
+  if (!host) return "填 Base URL 后，localhost 打开时已知厂商域名自动走本地代理补跨域头。";
+  if (hostIsPrivateName(host)) return "域名 " + host + " 是内网/localhost，本地代理不转发（防 SSRF），将直连。";
+  if (proxyHostWhitelisted(host)) return "连接方式：经本地代理转发到 " + host + "（白名单，自动补跨域头）。";
+  if (proxyHostAllowed(host)) return "连接方式：经本地代理转发到 " + host + "（你已确认放行）。";
+  return "连接方式：直连 " + host + "（自定义域名未确认放行，可能被跨域拦截；点测试连接时会询问确认）。";
+}
 /* Base URL 规范化：火山方舟只填根域名（缺 /api/v3）是连接失败常见因，自动补；
    尾斜杠去掉；误填完整端点（/models 等）剥回 Base。自定义代理域名不乱改路径。 */
-function normalizeBaseUrl(id, base){
+function normalizeBaseUrl(id, base, forRequest){
   var b = String(base || "").trim().replace(/\/+$/, "");
   if (!b) return id === "ark" ? "https://ark.cn-beijing.volces.com/api/v3"
     : id === "deepseek" ? "https://api.deepseek.com" : "";
@@ -3106,33 +3608,33 @@ function normalizeBaseUrl(id, base){
   try {
     var u = new URL(b);
     var path = u.pathname.replace(/\/+$/, "");
-    if (id === "ark" && /(^|\.)volces\.com$/i.test(u.hostname) &&
-        /^https?:$/.test(location.protocol) &&
-        /^(localhost|127\.0\.0\.1)$/.test(location.hostname)){
-      /* 经本地代理打开时自动走代理：方舟错误响应无 CORS 头，直连读不到 */
-      return location.origin + "/ark/api/v3";
-    }
     if (id === "ark" && /(^|\.)volces\.com$/i.test(u.hostname)){
       path = path.replace(/\/(models|chat\/completions|images\/generations|contents\/generations\/tasks(\/.*)?)$/, "");
       if (path === "" || path === "/") path = "/api/v3";
       else if (path === "/api") path = "/api/v3";
     }
     if (id === "deepseek" && /(^|\.)deepseek\.com$/i.test(u.hostname)){
-      if (/^https?:$/.test(location.protocol) &&
-          /^(localhost|127\.0\.0\.1)$/.test(location.hostname))
-        return location.origin + "/deepseek"; /* 本地代理转发补 CORS */
       path = path.replace(/\/(models|chat\/completions)$/, "");
       if (path === "/v1") path = ""; /* 官方 Base 不带 /v1 也可，统一根域名 */
     }
-    return u.origin + path;
+    /* localhost 打开时已知/已确认域名统一走通用本地代理补 CORS；
+       用户手填的 localhost 代理地址（/ark、/proxy 等）原样保留 */
+    if (/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return u.origin + path;
+    /* 保存/显示用直连 Base；只有真正发请求（cfgBase）才套本地代理，
+       免得设置里存进 localhost 代理地址、换打开方式就失效 */
+    return forRequest ? proxyUrlFor(u.origin + path) : u.origin + path;
   } catch(e){ return b; }
 }
-function cfgBase(cfg){ return normalizeBaseUrl(cfg._id, cfg.base); }
+function cfgBase(cfg){ return normalizeBaseUrl(cfg._id, cfg.base, true); }
 function fetchTimeout(url, opts, signal){
   var ctrl = new AbortController();
   var timer = setTimeout(function(){ ctrl.abort(); }, (state.settings.timeoutSec || 180) * 1000);
   if (signal) signal.addEventListener("abort", function(){ ctrl.abort(); });
   opts = opts || {};
+  try { var fu = new URL(String(url), location.href);
+    if (fu.origin === location.origin && /^(localhost|127\.0\.0\.1)$/.test(fu.hostname)){
+      opts.headers = Object.assign({}, opts.headers || {}, { "X-Nodal-Client": "1" });
+    } } catch(e){}
   opts.signal = ctrl.signal;
   return fetch(url, opts).finally(function(){ clearTimeout(timer); });
 }
@@ -3162,9 +3664,9 @@ function networkErrorText(err, url){
     "\n浏览器没拿到任何响应，原因可能是跨域（CORS）拦截、断网，或地址不可达——浏览器不区分这几种。" +
     "\n先查：Base URL 是否完整（火山方舟需带 /api/v3，已自动规范化）。" +
     (location.protocol === "file:"
-      ? "\n你现在是双击 index.html（file://）打开：方舟错误响应不带跨域头，浏览器读不到、只报 Failed to fetch。" +
-        "请改用本地代理：双击同文件夹里的「start-proxy.bat」，在打开的 http://localhost:8765/ 页面里使用（Base URL 会自动走代理）。"
-      : "\n若仍失败，确认本地代理窗口还开着，或把 Base URL 换成自己的代理地址。");
+      ? "\n你现在是双击 index.html（file://）打开：厂商错误响应常不带跨域头，浏览器读不到、只报 Failed to fetch。" +
+        "请改用 Nodal.exe（或 start-proxy.bat）在 http://localhost:8765/ 打开，各厂商请求会自动走本地代理补跨域头。"
+      : "\n若仍失败，确认 Nodal.exe 还在运行；自定义域名需在设置里确认放行后才走本地代理。");
 }
 function apiJson(url, opts, signal){
   return fetchTimeout(url, opts, signal).then(function(r){
@@ -3263,13 +3765,13 @@ function ratioPixels(ratio, res){
               "3:4":"832:1104", "21:9":"1584:672", "3:2":"1280:832", "2:3":"832:1280" };
   return map[ratio] || "1280:720";
 }
-function imgSizeFor(ratio){
-  if (IMG_SIZE[ratio]) return IMG_SIZE[ratio];
+function imgSizeFor(ratio, res){
+  var base = res === "1K" ? 1024 : res === "4K" ? 4096 : 2048;
   var p = String(ratio).split(":"); var ar = (+p[0])/(+p[1]);
-  if (!ar || !isFinite(ar)) return "2048x1152";
-  var w = ar >= 1 ? 2048 : Math.round(2048 * ar);
-  var h = ar >= 1 ? Math.round(2048 / ar) : 2048;
-  return w + "x" + h;
+  if (!ar || !isFinite(ar)) ar = 16/9;
+  var w = ar >= 1 ? base : Math.round(base * ar);
+  var h = ar >= 1 ? Math.round(base / ar) : base;
+  return (Math.round(w/8)*8) + "x" + (Math.round(h/8)*8);
 }
 /* ---- 视频适配器: build -> {url, body, pollUrl(id), parseSubmit, parsePoll} ---- */
 function buildVideoRequest(n){
@@ -3422,12 +3924,12 @@ function buildVideoRequest(n){
     var vars = { prompt: prompt, model: cfg.model, ratio: ratio, duration: dur,
       resolution: res, firstFrame: refs.first || "", lastFrame: refs.last || "",
       negative: neg, seed: seed, audio: !!n.genAudio };
-    url = fillTemplate(cfg.submitUrl, vars);
+    url = proxyUrlFor(fillTemplate(cfg.submitUrl, vars));
     if (!url) throw new Error("自定义模板还没填提交 URL（设置 → API → 视频厂商选自定义模板）");
     var tpl = cfg.bodyTemplate || '{"model":"{{model}}","prompt":"{{prompt}}","ratio":"{{ratio}}","duration":{{duration}}}';
     try { body = JSON.parse(fillTemplate(tpl, vars)); }
     catch(e){ throw new Error("自定义请求体模板填完占位符后不是合法 JSON：" + e.message); }
-    pollUrl = function(t){ return fillTemplate(cfg.pollUrl, Object.assign({}, vars, { taskId: t })); };
+    pollUrl = function(t){ return proxyUrlFor(fillTemplate(cfg.pollUrl, Object.assign({}, vars, { taskId: t }))); };
     parseSubmit = function(j){ return getPath(j, cfg.taskIdPath || "id"); };
     parsePoll = function(j){
       var st = String(getPath(j, cfg.statusPath || "status") || "");
@@ -3456,7 +3958,7 @@ function buildImageRequest(n){
   var refList = (refs.first ? [refs.first] : []).concat(refs.refImgs);
   if (id === "ark"){
     body = { model: cfg.model, prompt: prompt,
-      size: state.settings.draftMode ? "1024x576" : imgSizeFor(n.ratio),
+      size: state.settings.draftMode ? "1024x576" : imgSizeFor(n.ratio, n.resolution),
       response_format: "url", watermark: !!state.settings.watermark, seed: seed };
     if (neg) body.negative_prompt = neg;
     if (refList.length) body.image = refList;
@@ -3470,7 +3972,7 @@ function buildImageRequest(n){
     var editing = refList.length > 0;
     body = { model: cfg.model,
       input: { prompt: prompt },
-      parameters: { size: imgSizeFor(n.ratio).replace("x", "*"), n: 1,
+      parameters: { size: imgSizeFor(n.ratio, n.resolution).replace("x", "*"), n: 1,
         seed: seed, watermark: !!state.settings.watermark } };
     if (neg) body.input.negative_prompt = neg;
     if (editing) body.input.images = refList;
@@ -3489,7 +3991,7 @@ function buildImageRequest(n){
       return { status: "running", label: st };
     };
   } else if (id === "openai"){
-    body = { model: cfg.model, prompt: prompt, size: imgSizeFor(n.ratio), n: 1 };
+    body = { model: cfg.model, prompt: prompt, size: imgSizeFor(n.ratio, n.resolution), n: 1 };
     if (refList.length) body.image = refList;
     url = base + "/images/generations";
     parseSync = function(j){
@@ -3499,15 +4001,15 @@ function buildImageRequest(n){
     };
   } else {
     var vars = { prompt: prompt, model: cfg.model, ratio: n.ratio,
-      size: imgSizeFor(n.ratio), firstFrame: refList[0] || "",
+      size: imgSizeFor(n.ratio, n.resolution), firstFrame: refList[0] || "",
       negative: neg, seed: seed };
-    url = fillTemplate(cfg.submitUrl, vars);
+    url = proxyUrlFor(fillTemplate(cfg.submitUrl, vars));
     if (!url) throw new Error("自定义模板还没填提交 URL（设置 → API → 图片厂商选自定义模板）");
     var tpl = cfg.bodyTemplate || '{"model":"{{model}}","prompt":"{{prompt}}"}';
     try { body = JSON.parse(fillTemplate(tpl, vars)); }
     catch(e){ throw new Error("自定义请求体模板填完占位符后不是合法 JSON：" + e.message); }
     if (cfg.pollUrl){
-      pollUrl = function(t){ return fillTemplate(cfg.pollUrl, Object.assign({}, vars, { taskId: t })); };
+      pollUrl = function(t){ return proxyUrlFor(fillTemplate(cfg.pollUrl, Object.assign({}, vars, { taskId: t }))); };
       parseSubmit = function(j){ return getPath(j, cfg.taskIdPath || "id"); };
       parsePoll = function(j){
         var st = String(getPath(j, cfg.statusPath || "status") || "");
@@ -3532,6 +4034,35 @@ function providerKeyMissing(cfg){
   if (auth === "custom") return false;
   return !cfg.key;
 }
+/* 生成前模型可用性闸：已检测到当前模型未开通时，自动切已开通同类并提示；
+   没有任何能用模型时拦截说明，不让它直接报 ModelNotOpen 失败。 */
+function ensureUsableModel(n){
+  var cfg = providerCfgFor(n.type, n);
+  if (!cfg.model) return true;
+  if (modelOpened(n.type, cfg._id, cfg.model) !== false) return true;
+  var usable = usableModelList(n.type, cfg._id);
+  var fromLabel = (findProviderModel(n.type, cfg._id, cfg.model) || {}).label || cfg.model;
+  if (!usable.length){
+    toast("「" + fromLabel + "」未开通，且检测结果里没有能用的" +
+      (n.type === "image" ? "图片" : "视频") + "模型。去厂商控制台开通后，在设置里点「检测已开通模型」再生成。", true);
+    logEvent("warn", "生成", "拦截：模型未开通且无可用同类 " + providerLabel(n.type, n));
+    openSettings();
+    return false;
+  }
+  var to = usable[0];
+  if (n.modelOverride) n.modelOverride = to.id;
+  else {
+    var live = state.settings.providerCfg[n.type][cfg._id];
+    live.model = to.id;
+    if (to.price) live.price = to.price;
+    syncLegacyFromProviders();
+  }
+  save();
+  if (typeof renderEditor === "function") renderEditor();
+  toast("「" + fromLabel + "」未开通，已自动切到能用的「" + to.label + "」再生成");
+  logEvent("warn", "生成", "模型未开通自动切换：" + fromLabel + " → " + to.label);
+  return true;
+}
 function validateGenerate(n){
   if (n.type === "group"){ toast("组节点不能直接生成，双击进入子层操作里面的节点", true); return false; }
   var cfg = providerCfgFor(n.type, n);
@@ -3540,6 +4071,7 @@ function validateGenerate(n){
     toast("先给「" + PROVIDERS[n.type][cfg._id].label + "」填 API Key 才能生成。Key 只存在你这台设备的浏览器本地。", true);
     return false;
   }
+  if (!ensureUsableModel(n)) return false;
   if (!n.prompt.trim() && !n.refs.length){
     toast("先写一句提示词再生成", true);
     n.expanded = true; renderNode(n); focusPrompt(n);
@@ -3573,8 +4105,25 @@ function validateGenerate(n){
 }
 var genQueue = [];
 function generate(n, opts){
+  opts = opts || {};
   syncPromptTokens(n, false);
   if (n.status === "generating") return;
+  /* 还没检测过可用模型时，生成前先自动检测一次（方舟列出≠开通，
+     不检测就会直接撞 ModelNotOpen，如 Seedream 5.5 未开通） */
+  if (!opts._modelChecked && n.type !== "group"){
+    var cfg0 = providerCfgFor(n.type, n);
+    if (cfg0._id === "ark" && !providerKeyMissing(cfg0) && cfg0.model &&
+        modelOpened(n.type, cfg0._id, cfg0.model) === null){
+      toast("生成前先检测哪些模型能用…");
+      detectModels(n.type).then(function(){
+        generate(n, Object.assign({}, opts, { _modelChecked: true }));
+      }, function(){
+        generate(n, Object.assign({}, opts, { _modelChecked: true }));
+      });
+      return;
+    }
+  }
+  confirmCustomProxyHost(providerCfgFor(n.type, n));
   if (!validateGenerate(n)) { renderAll(); return; }
   if (n.type === "video" && !(opts && opts.skipCostConfirm) && +state.settings.costThreshold > 0){
     var est = estimateVideoCost(n);
@@ -3628,6 +4177,31 @@ function startGenerate(n, opts){
     if (rt.cancelled){
       n.status = n.media ? "done" : "empty";
       toast("已取消生成");
+    } else if (/ModelNotOpen|has not activated|未开通/i.test(String(err && err.message || err)) &&
+               !(opts && opts._modelRetried)){
+      /* 撞上未开通：该模型立即标记不能用、从选项移除，切能用同类重试；
+         没有已知能用模型时先探针检测再重试，不再把未开通标能用 */
+      var cfgE = providerCfgFor(n.type, n);
+      var errText = String(err && err.message || err);
+      var named = errText.match(/model\s+([A-Za-z0-9._-]+)/i);
+      markModelBlocked(n.type, cfgE._id, (named && named[1]) || cfgE.model);
+      n.status = "empty"; n.error = "";
+      renderNode(n, true); save(); drainGenQueue();
+      logEvent("warn", "生成", "ModelNotOpen，已标记不能用并切换重试「" + n.title + "」");
+      if (usableModelList(n.type, cfgE._id).length && ensureUsableModel(n)){
+        generate(n, Object.assign({}, opts, { _modelChecked: true, _modelRetried: true }));
+      } else {
+        toast("模型未开通，正在探针检测能用的模型并自动切换重试…");
+        detectModels(n.type, { force: true }).then(function(ok){
+          if (ok && usableModelList(n.type, cfgE._id).length)
+            generate(n, Object.assign({}, opts, { _modelChecked: true, _modelRetried: true }));
+          else {
+            n.status = "error"; n.error = errText;
+            renderNode(n, true); save();
+          }
+        });
+      }
+      return;
     } else {
       n.status = "error";
       n.error = err && err.message ? err.message : String(err);
@@ -3729,27 +4303,35 @@ function genVideo(n, signal, rt){
     return pollGeneric(n, req, taskId, signal, rt);
   });
 }
-function buildChatRequest(text){
+function buildChatRequest(text, opts){
+  opts = opts || {};
   var cfg = providerCfgFor("text");
-  var system = (state.settings.agentSystem || "").trim() || AGENT_SYSTEM;
-  var user = "画布上下文：" + JSON.stringify(agentContext()) + "\n用户指令：" + text;
+  var system = opts.system || ((state.settings.agentSystem || "").trim() || AGENT_SYSTEM);
+  var user = opts.user || ("画布上下文：" + JSON.stringify(agentContext()) + "\n用户指令：" + text);
   var temp = Math.min(2, Math.max(0, +state.settings.agentTemp));
   if (isNaN(temp)) temp = 0.3;
   if (cfg._id === "custom"){
     var vars = { model: cfg.model, system: system, user: user, temperature: temp };
-    var url = fillTemplate(cfg.submitUrl, vars);
+    var url = proxyUrlFor(fillTemplate(cfg.submitUrl, vars));
     if (!url) throw new Error("文本自定义模板还没填提交 URL");
     var tpl = cfg.bodyTemplate ||
       '{"model":"{{model}}","messages":[{"role":"system","content":"{{system}}"},{"role":"user","content":"{{user}}"}],"temperature":{{temperature}}}';
     var body;
     try { body = JSON.parse(fillTemplate(tpl, vars)); }
     catch(e){ throw new Error("文本自定义模板不是合法 JSON：" + e.message); }
+    if (opts.messages) body.messages = opts.messages;
     return { cfg: cfg, url: url, body: mergeExtra(body, cfg, "text") };
   }
+  var chatBody = { model: cfg.model,
+    messages: opts.messages || [{ role: "system", content: system }, { role: "user", content: user }] };
+  if (/reasoner/i.test(cfg.model || "")){
+    /* DeepSeek reasoner 不支持 temperature / JSON 模式，带了会被拒或忽略 */
+  } else {
+    chatBody.temperature = temp;
+    if (cfg._id === "deepseek" && !opts.chat) chatBody.response_format = { type: "json_object" };
+  }
   return { cfg: cfg, url: cfgBase(cfg) + "/chat/completions",
-    body: mergeExtra({ model: cfg.model,
-      messages: [{ role: "system", content: system }, { role: "user", content: user }],
-      temperature: temp }, cfg, "text") };
+    body: mergeExtra(chatBody, cfg, "text") };
 }
 function buildChatBody(text){ return buildChatRequest(text).body; }
 
@@ -3762,7 +4344,16 @@ var logSaveTimer = null;
 function logEvent(level, cat, msg){
   var wf = (typeof activeWorkflow === "function" && activeWorkflow()) ? activeWorkflow().name : "";
   var clean = String(msg == null ? "" : msg);
-  if (state.settings.key) clean = clean.split(state.settings.key).join("***");
+  var secrets = [state.settings.key];
+  try { ["video","image","text"].forEach(function(k){
+    Object.keys(state.settings.providerCfg[k] || {}).forEach(function(id){
+      var c = state.settings.providerCfg[k][id];
+      secrets.push(c.key, c.ak, c.sk);
+    }); }); } catch(e){}
+  secrets.forEach(function(sec){
+    if (sec && String(sec).length >= 6) clean = clean.split(String(sec)).join("***"); });
+  clean = clean.replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, "$1***")
+    .replace(/((?:api[_-]?key|access[_-]?token|authorization)["'\s:=]+)[^"'\s,]+/gi, "$1***");
   logs.push({ t: Date.now(), level: level || "info", cat: cat || "", wf: wf, msg: clean.slice(0, 600) });
   var lim = Math.max(50, +state.settings.logLimit || 500);
   if (logs.length > lim) logs = logs.slice(logs.length - lim);
@@ -3860,6 +4451,8 @@ function logicTextFor(prompt){
 }
 function finalPrompt(n){
   var base = promptForApi(n);
+  /* Agent 按用户要求建的节点：提示词原文发送，不加前后缀、不逻辑扩写 */
+  if (n.agentStrict) return base;
   var pre = (state.settings.promptPrefix || "").trim();
   var suf = (state.settings.promptSuffix || "").trim();
   if (pre) base = pre + " " + base;
@@ -4119,8 +4712,9 @@ function locateNode(n){
     renderAll(); renderBreadcrumb();
   }
   selected = {}; selected[n.id] = true;
-  state.view.x = canvasEl.clientWidth / 2 - (n.x + 150) * state.view.scale;
-  state.view.y = canvasEl.clientHeight / 2 - (n.y + 140) * state.view.scale;
+  var ins = safeInsets();
+  state.view.x = (ins.left + canvasEl.clientWidth - ins.right) / 2 - (n.x + nodeW()/2) * state.view.scale;
+  state.view.y = (ins.top + canvasEl.clientHeight - ins.bottom) / 2 - (n.y + 140) * state.view.scale;
   applyView(); renderAll(); save();
 }
 
@@ -4250,9 +4844,10 @@ var agentMsgs = [];       /* [{role,text,card:{kind,nodeId,shots,before,after,id
 var agentRefs = [];       /* @ 顺序对应的节点 id */
 var agentUploadPending = false;
 function agentRefsAdd(n){
-  if (agentRefs.indexOf(n.id) < 0) agentRefs.push(n.id);
+  var existIdx = agentRefs.indexOf(n.id);
+  if (existIdx < 0) agentRefs.push(n.id);
   var ta = document.getElementById("agentText");
-  var token = "@" + agentRefs.length;
+  var token = "@" + (existIdx >= 0 ? existIdx + 1 : agentRefs.length);
   ta.value = (ta.value ? ta.value.replace(/\s+$/, "") + " " : "") + token + " ";
   togglePanel("agentPanel", true);
 }
@@ -4278,7 +4873,7 @@ function renderAgentMsgs(){
       } else if (c.kind === "plan"){
         card = '<div class="agentcard"><div class="actitle">' + esc(c.title || "计划") + '</div>' +
           '<ol class="aclist">' + (c.items || []).map(function(x){ return "<li>" + esc(x) + "</li>"; }).join("") + '</ol>' +
-          (c.done ? '<div class="acdone">已执行</div>' :
+          (c.done ? '<div class="acdone">' + (c.done === "cancelled" ? "已取消，未执行" : "已执行") + '</div>' :
             '<div class="acbtns"><button data-agent="confirm" data-i="' + i + '" class="primary">确认执行</button>' +
             '<button data-agent="cancelplan" data-i="' + i + '">取消</button></div>') + '</div>';
       } else if (c.kind === "optimize"){
@@ -4289,7 +4884,7 @@ function renderAgentMsgs(){
             '<button data-agent="cancelplan" data-i="' + i + '">不用</button></div>') + '</div>';
       }
     }
-    return '<div class="amsg ' + m.role + '">' +
+    return '<div class="amsg ' + (m.role === "user" ? "user" : "agent") + '">' +
       (m.text ? '<div class="abubble">' + esc(m.text) + '</div>' : "") + card + '</div>';
   }).join("");
   box.scrollTop = box.scrollHeight;
@@ -4308,8 +4903,9 @@ function agentCardAction(act, i){
     if (n3.confirmed) showConfirm("「" + n3.title + "」已定版，确认删除？", "删除", function(){ deleteNodes([n3.id]); renderAgentMsgs(); });
     else { deleteNodes([n3.id]); renderAgentMsgs(); }
   }
-  else if (act === "confirm"){ c.done = true; executePlan(c.plan, true); renderAgentMsgs(); save(); }
-  else if (act === "cancelplan"){ c.done = true; pushAgent("agent", "已取消。"); }
+  else if (act === "confirm"){ c.done = true; executePlan(c.plan, true, c.spec); renderAgentMsgs(); save(); }
+  else if (act === "cancelplan"){ c.done = "cancelled"; renderAgentMsgs(); save();
+    pushAgent("agent", "已取消，没有执行任何操作。"); }
   else if (act === "applyopt"){
     var n4 = nodeById(c.nodeId);
     if (n4){ setNodePrompt(n4, c.after, true); n4.expanded = true; renderAll(n4.id); save(); }
@@ -4321,48 +4917,493 @@ function selectedNode(){
   var ids = Object.keys(selected);
   return ids.length === 1 ? nodeById(ids[0]) : null;
 }
+/* Agent 权限上下文：各厂商配置状态 + 检测到的能用/不能用模型 + 画布状态。
+   只给状态不给秘密：绝不注入 Key/AK/SK 明文，也不注入 Base URL 里的凭据。 */
+function agentProviderContext(){
+  var out = {};
+  ["video", "image", "text"].forEach(function(kind){
+    var activeId = providerIdFor(kind);
+    out[kind] = Object.keys(PROVIDERS[kind]).map(function(id){
+      var cfg = Object.assign({}, (state.settings.providerCfg[kind] || {})[id] || {});
+      cfg._id = id; cfg._kind = kind;
+      var entry = getAvailability(kind, id);
+      var usable = entry ? usableModelList(kind, id).map(function(m){
+        return { id: m.id, label: m.label,
+                 price: m.price != null ? m.price : (cfg.price || null) }; }) : null;
+      var blocked = entry ? providerModels(kind, id)
+        .filter(function(m){ return modelOpened(kind, id, m.id) === false; })
+        .map(function(m){ return { id: m.id, label: m.label }; }) : null;
+      return {
+        providerId: id, label: PROVIDERS[kind][id].label,
+        active: id === activeId,
+        hasKey: !providerKeyMissing(cfg),
+        currentModel: cfg.model || "",
+        currentModelUsable: modelOpened(kind, id, cfg.model),
+        price: cfg.price != null ? cfg.price : null,
+        detected: !!entry,
+        detectedAt: entry ? entry.at : null,
+        detectMethod: entry ? (entry.method || "") : null,
+        usableModels: usable,
+        blockedModels: blocked,
+        catalogModels: providerModels(kind, id).map(function(m){
+          return { id: m.id, label: m.label, price: m.price != null ? m.price : null,
+                   warn: m.warn || null }; })
+      };
+    });
+  });
+  return out;
+}
 function agentContext(){
+  var nodes = layerNodes();
   return {
     workflow: activeWorkflow() ? activeWorkflow().name : "",
+    workflows: state.workflows.map(function(w){
+      return { name: w.name, active: w.id === state.activeWorkflowId }; }),
     layer: state.layerPath.map(function(id){ var g = nodeById(id); return g ? g.title : ""; }),
     selected: (function(){ var n = selectedNode();
       return n ? { id: n.id, title: n.title, type: n.type, prompt: n.prompt, confirmed: n.confirmed } : null; })(),
+    selectedIds: Object.keys(selected),
     refs: agentRefs.map(function(id, i){ var n = nodeById(id);
       return n ? { token: "@" + (i+1), id: n.id, title: n.title, type: n.type, confirmed: n.confirmed } : null; })
       .filter(Boolean),
-    nodes: layerNodes().slice(0, 40).map(function(n){
-      return { id: n.id, title: n.title, type: n.type, confirmed: n.confirmed, hasMedia: !!n.media }; })
+    nodes: nodes.slice(0, 40).map(function(n){
+      return { id: n.id, title: n.title, type: n.type, confirmed: n.confirmed,
+               hasMedia: !!n.media, status: n.status || "",
+               prompt: String(n.prompt || "").slice(0, 200),
+               refs: (n.refs || []).slice() }; }),
+    edges: nodes.reduce(function(acc, n){
+      (n.refs || []).forEach(function(up){ acc.push({ from: up, to: n.id }); });
+      return acc;
+    }, []),
+    providers: agentProviderContext(),
+    settings: {
+      defRatioImg: state.settings.defRatioImg, defRatioVid: state.settings.defRatioVid,
+      defResImg: state.settings.defResImg, defResVid: state.settings.defResVid,
+      defDuration: state.settings.defDuration, confirmGate: state.settings.confirmGate,
+      agentPreferLocal: state.settings.agentPreferLocal
+    }
   };
 }
+/* 只读查询意图：问模型有没有/当前设置/节点状态，直接查直接答，不建节点 */
+function isAgentQuery(text){
+  var t = String(text || "").trim();
+  if (!t) return false;
+  if (/(哪个|什么|哪些|有没有|可用|能用|可以使用|开通|查|检测|看看|看一下|告诉我|现在|当前).{0,14}(大模型|模型|厂商)/.test(t) &&
+      !/(生成|画|做|建).{0,10}(图|图片|视频|节点)/.test(t)) return true;
+  if (/(大模型|模型).{0,10}(有没有|可用|能用|可以使用|开通|哪些|什么)/.test(t)) return true;
+  if (/(当前|现在|目前).{0,8}(设置|配置|用的|模型|厂商|画质|比例)/.test(t)) return true;
+  if (/(画布|节点).{0,10}(状态|有几个|几个|有什么|哪些|情况)/.test(t)) return true;
+  if (/^(查|检测|看一下|看看)(一下)?(模型|设置|节点|画布)/.test(t)) return true;
+  return false;
+}
+function queryKindsFor(text){
+  var t = String(text || "");
+  var kinds = [];
+  if (/视频|seedance|可灵|kling|万相.*视频|runway|luma|pika|海螺/i.test(t)) kinds.push("video");
+  if (/图片|图像|seedream|生图|画图/i.test(t)) kinds.push("image");
+  if (/文本|聊天|deepseek|agent|对话/i.test(t)) kinds.push("text");
+  return kinds.length ? kinds : ["video", "image", "text"];
+}
+function kindLabel(kind){ return kind === "video" ? "视频" : kind === "image" ? "图片" : "文本"; }
+function agentModelReport(kind){
+  var ctx = agentProviderContext()[kind];
+  var act = ctx.filter(function(p){ return p.active; })[0] || ctx[0];
+  var lines = ["【" + kindLabel(kind) + "】当前厂商：" + act.label +
+    "，当前模型：" + (act.currentModel || "未设置") +
+    "，Key：" + (act.hasKey ? "已填" : "没填")];
+  if (!act.hasKey){
+    lines.push("还没填 Key，没法检测哪些模型开通。去设置 → API 填 " + act.label + " 的 Key 后再问我。");
+    return lines.join("\n");
+  }
+  if (!act.detected){
+    lines.push("还没检测过这个厂商的可用模型，目录里有：" +
+      act.catalogModels.map(function(m){ return m.label; }).join("、") +
+      "。目录列出不等于已开通。");
+    return lines.join("\n");
+  }
+  lines.push("检测结果（" + (act.detectMethod || "模型列表") + "）：能用的 " +
+    act.usableModels.length + " 个" +
+    (act.usableModels.length
+      ? "：" + act.usableModels.map(function(m){
+          return m.label + (m.price ? "（¥" + m.price + "/秒）" : ""); }).join("、")
+      : "，目录内模型都未开通，去厂商控制台开通后再检测。"));
+  if (act.blockedModels && act.blockedModels.length)
+    lines.push("不能用的（未开通）：" +
+      act.blockedModels.map(function(m){ return m.label; }).join("、"));
+  lines.push("当前模型" + (act.currentModelUsable === true ? "能用 ✓"
+    : act.currentModelUsable === false ? "不能用 ✗，生成前会自动切到能用的，或让我帮你切（我会先出计划卡确认）"
+    : "可用性未知"));
+  var others = ctx.filter(function(p){ return !p.active && p.hasKey; });
+  if (others.length)
+    lines.push("其他已填 Key 的厂商：" + others.map(function(p){
+      return p.label + "（当前模型 " + (p.currentModel || "未设置") +
+        (p.detected ? "，能用 " + p.usableModels.length + " 个" : "，未检测") + "）";
+    }).join("；"));
+  return lines.join("\n");
+}
+function agentStatusReport(){
+  var ctx = agentContext();
+  var lines = ["当前工作流：「" + (ctx.workflow || "无") + "」，共 " +
+    ctx.workflows.length + " 个工作流；当前层 " + ctx.nodes.length + " 个节点、" +
+    ctx.edges.length + " 条连线。"];
+  if (ctx.nodes.length)
+    lines.push("节点：" + ctx.nodes.map(function(n){
+      return "「" + n.title + "」" + (n.type === "video" ? "视频" : n.type === "image" ? "图片" : n.type) +
+        (n.hasMedia ? (n.confirmed ? "·已定版" : "·未定版") : "·空") +
+        (n.status && n.status !== "empty" && n.status !== "done" ? "·" + n.status : "");
+    }).join("、"));
+  lines.push("默认：图片 " + ctx.settings.defRatioImg + " / " + ctx.settings.defResImg +
+    "，视频 " + ctx.settings.defRatioVid + " / " + ctx.settings.defResVid +
+    " / " + ctx.settings.defDuration + " 秒；定版门 " +
+    (ctx.settings.confirmGate ? "开" : "关") + "。");
+  return lines.join("\n");
+}
+/* 只读查询执行：没检测过就先触发检测再答；查询不建节点、不生成、不改设置 */
+function agentQueryReply(text, kindsOverride){
+  var kinds = kindsOverride && kindsOverride.length ? kindsOverride : queryKindsFor(text);
+  var wantStatus = /(设置|配置|节点|画布|状态|画质|比例)/.test(text) &&
+    !/(大模型|模型).{0,10}(有没有|可用|能用|可以使用|开通)/.test(text);
+  var pending = kinds.filter(function(kind){
+    var cfg = providerCfgFor(kind);
+    return !providerKeyMissing(cfg) && !getAvailability(kind, cfg._id) &&
+      ["ark", "openai", "deepseek", "wan"].indexOf(cfg._id) >= 0;
+  });
+  function answer(){
+    var parts = [];
+    if (wantStatus || kinds.length === 3 && /(设置|状态)/.test(text))
+      parts.push(agentStatusReport());
+    kinds.forEach(function(kind){ parts.push(agentModelReport(kind)); });
+    pushAgent("agent", parts.join("\n\n"));
+  }
+  if (!pending.length){ answer(); return Promise.resolve(true); }
+  pushAgent("agent", "我先检测一下" + pending.map(kindLabel).join("、") +
+    "模型哪些真开通（无费用探针，不生成不扣费）…");
+  var chain = Promise.resolve();
+  pending.forEach(function(kind){
+    chain = chain.then(function(){ return detectModels(kind); });
+  });
+  return chain.then(function(){ answer(); return true; }, function(){ answer(); return true; });
+}
 var AGENT_SYSTEM = "你是节点画布制作助手。只输出一个 JSON 对象，不要解释。格式：" +
-  '{"reply":"给用户的一句话","actions":[{"type":"create_image|create_video|derive|optimize_prompt|storyboard|organize|delete|reply",' +
+  '{"reply":"给用户的一句话","actions":[{"type":"create_image|create_video|derive|optimize_prompt|storyboard|organize|delete|query_models|query_status|switch_model|switch_provider|reply",' +
   '"prompt":"提示词","title":"节点名","nodeId":"目标节点id(可选)","deriveType":"image|video",' +
+  '"count":1,"ratio":"9:16","duration":5,"resolution":"720p","model":"模型id","generate":true,' +
   '"shots":[{"title":"镜头名","prompt":"该镜提示词","type":"image|video"}],' +
   '"logic":"画面逻辑：空间布局/人物朝向/机位/反向约束"}]}。' +
   "规则：只描述画面默认 create_image；提到视频/动起来/镜头运动用 create_video；" +
   "基于选中或@节点用 derive 并填 nodeId；优化提示词用 optimize_prompt，prompt 填优化后的完整提示词；" +
   "拆分镜用 storyboard 给 shots；整理画布用 organize；删除用 delete 并填 nodeId。" +
-  "提示词里引用素材用 @1 @2 对应上下文 refs。不要编造不存在的 nodeId。";
+  "提示词里引用素材用 @1 @2 对应上下文 refs。不要编造不存在的 nodeId。" +
+  "严格按用户要求干活：prompt 必须逐字复制用户给的画面描述原文，不改写、不扩写、不加风格词；" +
+  "只有用户明确要求优化提示词时才允许改写。数量 count、比例 ratio、时长 duration、清晰度 resolution、" +
+  "模型 model 只填用户明确说过的，没说的留空用默认；用户说只建节点不生成时 generate=false。" +
+  "不多建节点：用户没说数量就只建 1 个；不自动生成用户没要求的；引用只用用户写了的 @编号。" +
+  "问候、闲聊、提问且没有明确生成/建节点意图时，只用 reply 动作回复，绝不建节点、不生成。" +
+  "上下文里有 providers：各厂商是否填 Key、当前模型、检测到的能用/不能用模型名单，你知道大模型有没有，" +
+  "不要说查不到。问哪些模型能用用 query_models（kind 填 video|image|text），问设置/节点状态用 query_status；" +
+  "查询类直接执行不用确认。用户要求切模型/切厂商时用 switch_model/switch_provider（填 kind、providerId、model），" +
+  "这类改设置必须先出计划卡等用户确认，绝不直接改。生成/删除/批量同样先计划卡确认。";
+/* 意图判定：没有明确生成/操作意图的话（问候、闲聊、提问、纯描述）绝不建节点。
+   这是硬闸：本地兜底和文本模型计划都要过它。 */
+function hasExplicitIntent(text){
+  var t = String(text || "").trim();
+  if (!t) return false;
+  /* 问句/讨论/闲聊默认聊天；只有直接祈使（帮我/请/直接/现在+动作）才算干活 */
+  var imperative = /^(帮我|请帮我|请|直接|现在|马上|给我|替我)/.test(t);
+  var chatty = /(聊聊|聊一下|讨论|谈谈|想想|看看|说说|为什么|怎么|如何|能不能|可不可以|可以吗|是不是|有没有|什么|吗[？?]?$|呢[？?]?$|[？?]$|你好|您好|hello|hi\b|hey\b|在吗|谢谢|辛苦|你是谁|你能做什么|有什么功能)/i.test(t);
+  if (chatty && !imperative) return false;
+  /* 动作词 + 对象：光有动作词或光描述画面都不算 */
+  var verbObj = /(生成|画|绘制|做|建|创建|新建|派生|出).{0,12}(图|图片|视频|节点|分镜|镜头|海报|壁纸|动画|片子)/.test(t)
+    || /(图|图片|视频|节点).{0,8}(生成|派生|动起来)/.test(t)
+    || /(删除|删掉|移除).{0,10}(节点|图片|视频|这个|它|@)/.test(t)
+    || /(整理|排版|对齐).{0,6}(画布|节点)/.test(t)
+    || /(优化|改写|润色|修改).{0,8}(提示词|prompt)/i.test(t)
+    || /(拆|做|生成|排).{0,6}分镜/.test(t)
+    || /(换背景|改图|图生图|图生视频|文生图|文生视频)/.test(t)
+    || /参考.{0,8}(生成|派生|做|画)/.test(t)
+    || /(用这张|用这个|基于).{0,12}(生成|派生|做|画|改)/.test(t)
+    || /(画|绘制)(一|个|张|只|幅|条)/.test(t)
+    || /(切|换|改用|切换).{0,10}(模型|厂商)/.test(t)
+    || /^(切到|换成|改用|切换到)/.test(t)
+    || /^(生成|画|做|建|创建|新建|删除|整理|优化|拆分镜|派生)[：:，,\s]/.test(t);
+  if (verbObj) return true;
+  /* 明确祈使 + 生成类动作（对象可省略，如「帮我生成」） */
+  if (imperative && /(生成|画|做|建|删除|整理|优化|派生|分镜)/.test(t)) return true;
+  return false;
+}
+function isChatOnly(text){
+  return !hasExplicitIntent(text);
+}
+/* ===== 严格按用户要求：从原话提取数量/比例/时长/模型/引用/提示词原文 =====
+   文本模型给的计划必须先过 enforcePlanSpec 对齐到这份 spec 才能执行：
+   提示词不改写扩写、数量不多建、没说的用默认并在计划卡标明。 */
+function cnNumVal(s){
+  var map = { "一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10 };
+  if (/^\d+$/.test(s)) return +s;
+  if (s === "十") return 10;
+  var m = /^十([一二三四五六七八九])$/.exec(s); if (m) return 10 + map[m[1]];
+  m = /^([二三四五六七八九])十([一二三四五六七八九])?$/.exec(s);
+  if (m) return map[m[1]] * 10 + (m[2] ? map[m[2]] : 0);
+  return map[s] || null;
+}
+function extractPromptVerbatim(text){
+  var t = String(text || "").trim();
+  /* 冒号后是用户给的提示词原文：取该段，再剥掉尾随的参数话（比例/模型/时长） */
+  var colon = t.match(/(?:生成|画|做|建|创建|新建|派生|提示词|描述)[^：:\n]{0,24}[：:]\s*([\s\S]+)$/);
+  if (colon && colon[1].trim()) t = colon[1].trim();
+  /* 去掉指令脚手架（帮我生成一张图片/视频、数量、比例、时长、模型等参数话），
+     剩下的画面描述逐字保留 */
+  t = t.replace(/^(帮我|请帮我|请|直接|现在|马上|给我|替我)\s*/, "");
+  t = t.replace(/^(生成|画|绘制|做|建|创建|新建|派生|出)\s*/, "");
+  t = t.replace(/^(一|两|二|三|四|五|六|七|八|九|十|\d+)\s*(张|个|条|段|幅)?\s*/, "");
+  t = t.replace(/^(图片|图|视频|节点|海报|壁纸|动画|片子|镜头)\s*/, "");
+  t = t.replace(/[，,；;。]?\s*(用|使用)\s*(seedream|seedance|kling|可灵|万相|wan|runway|luma|pika|海螺|hailuo|sora|gpt-image|dall-?e)[^，,；;。]*/gi, "");
+  t = t.replace(/^(生成|画|绘制|做|建|创建|新建|派生|出)\s*/, "");
+  t = t.replace(/^(一|两|二|三|四|五|六|七|八|九|十|\d+)\s*(张|个|条|段|幅)?\s*/, "");
+  t = t.replace(/^(图片|图|视频|节点|海报|壁纸|动画|片子|镜头)\s*/, "");
+  t = t.replace(/[，,；;。]?\s*(比例|画幅)?\s*\d+\s*[:：]\s*\d+/g, "");
+  t = t.replace(/[，,；;。]?\s*(竖屏|横屏|方图|正方形)/g, "");
+  t = t.replace(/[，,；;。]?\s*\d+\s*(秒|s\b)/gi, "");
+  t = t.replace(/[，,；;。]?\s*(480|720|1080)p/gi, "");
+  t = t.replace(/^[：:，,、\s]+/, "").replace(/[，,；;。\s]+$/, "").trim();
+  return t;
+}
+function findModelInText(text){
+  var t = String(text || "").toLowerCase().replace(/[\s_-]+/g, "");
+  var best = null;
+  ["image", "video"].forEach(function(kind){
+    Object.keys(PROVIDERS[kind]).forEach(function(pid){
+      (PROVIDERS[kind][pid].models || []).forEach(function(m){
+        var label = m.label.replace(/（[^）]*）/g, "").trim();
+        var keys = [m.id, label].map(function(x){
+          return String(x).toLowerCase().replace(/[\s_-]+/g, ""); });
+        keys.forEach(function(k){
+          if (k.length >= 5 && t.indexOf(k) >= 0 &&
+              (!best || k.length > best.keyLen))
+            best = { kind: kind, providerId: pid, modelId: m.id,
+                     label: label, keyLen: k.length };
+        });
+      });
+    });
+  });
+  return best;
+}
+function extractUserSpec(text){
+  var t = String(text || "");
+  var spec = { raw: t, count: null, ratio: null, duration: null, resolution: null,
+    model: null, refs: [], noGenerate: false, createOnly: false,
+    optimize: false, storyboard: false, shots: null, prompt: "",
+    keep: "", change: "" };
+  var cm = t.match(/(\d+|[一二两三四五六七八九十]+)\s*(张|幅|条|段|个)\s*(图片|图|视频|节点|海报|壁纸|动画|片子)?/);
+  if (cm && !/第/.test(t.slice(Math.max(0, cm.index - 1), cm.index)))
+    spec.count = cnNumVal(cm[1]);
+  var sm = t.match(/(\d+|[一二两三四五六七八九十]+)\s*(个)?\s*(镜头|分镜)/);
+  if (sm) spec.shots = cnNumVal(sm[1]);
+  var rm = t.match(/(\d+)\s*[:：]\s*(\d+)/);
+  if (rm) spec.ratio = rm[1] + ":" + rm[2];
+  else if (/竖屏|竖版/.test(t)) spec.ratio = "9:16";
+  else if (/横屏|横版/.test(t)) spec.ratio = "16:9";
+  else if (/方图|正方形|1比1/.test(t)) spec.ratio = "1:1";
+  var dm = t.match(/(\d+(?:\.\d+)?)\s*(秒|s\b)/i);
+  if (dm) spec.duration = Math.round(+dm[1]);
+  var resm = t.match(/(480|720|1080)\s*p/i);
+  if (resm) spec.resolution = resm[1] + "p";
+  else { var iresm = t.match(/\b(1K|2K|4K)\b/i); if (iresm) spec.resolution = iresm[1].toUpperCase(); }
+  spec.model = findModelInText(t);
+  var seen = {};
+  t.replace(/@(\d+)/g, function(s, d){
+    var k = +d;
+    if (!seen[k]){ seen[k] = true; spec.refs.push(k); }
+    return s;
+  });
+  spec.noGenerate = /(不要|别|先不|不用|无需|禁止)[^，。]{0,6}(生成|出图)/.test(t) ||
+    /只(建|创建|新建)[^，。]{0,8}节点/.test(t);
+  spec.createOnly = spec.noGenerate ||
+    /(建|创建|新建|加|添加)(一|两|二|三|四|五|六|七|八|九|十|\d+)?\s*(个)?\s*(图片|视频)?\s*节点/.test(t) &&
+    !/(生成|出图|画|做成|动起来)/.test(t.replace(/节点/g, ""));
+  spec.optimize = /(优化|改写|润色|修改).{0,8}(提示词|prompt)/i.test(t);
+  spec.storyboard = /分镜/.test(t);
+  var kc = parseKeepChange(t);
+  spec.keep = kc.keep; spec.change = kc.change;
+  spec.prompt = extractPromptVerbatim(t)
+    .replace(/保留\s*[：:]?\s*[^；;。\n]+[；;。]?/, "")
+    .replace(/(?:改变|改成|换成)\s*[：:]?\s*[^；;。\n]+[；;。]?/, "")
+    .replace(/^[，,；;。\s]+|[，,；;。\s]+$/g, "").trim();
+  return spec;
+}
+function specDefaultsFor(type){
+  var cfg = providerCfgFor(type);
+  return {
+    ratio: type === "video" ? (state.settings.defRatioVid || "16:9")
+                            : (state.settings.defRatioImg || "16:9"),
+    duration: state.settings.defDuration || 5,
+    resolution: rememberedRes(type),
+    model: cfg.model, providerId: cfg._id,
+    providerLabel: PROVIDERS[type][cfg._id].label
+  };
+}
+/* 把模型/本地计划强制对齐用户 spec：数量、提示词原文、参数、引用、生成与否 */
+function enforcePlanSpec(plan, spec){
+  if (!plan || !Array.isArray(plan.actions)) return plan;
+  var acts = plan.actions.filter(function(a){ return a.type !== "reply"; });
+  if (!acts.length) return plan;
+  /* 优化提示词只在用户明确要求时保留，否则丢弃（不擅自改写） */
+  if (!spec.optimize)
+    acts = acts.filter(function(a){ return a.type !== "optimize_prompt"; });
+  var creates = acts.filter(function(a){
+    return ["create_image","create_video","derive"].indexOf(a.type) >= 0; });
+  if (creates.length){
+    var want = spec.count != null ? Math.max(1, Math.min(12, spec.count)) : 1;
+    /* 不多建：超出用户数量的截掉；不够的按同一要求补齐到用户数量 */
+    while (creates.length > want){
+      var drop = creates.pop();
+      acts.splice(acts.indexOf(drop), 1);
+    }
+    while (creates.length < want){
+      var copy = JSON.parse(JSON.stringify(creates[0]));
+      acts.push(copy); creates.push(copy);
+    }
+  }
+  acts.forEach(function(a){
+    if (["create_image","create_video","derive"].indexOf(a.type) < 0) return;
+    var type = a.type === "create_video" ||
+      (a.type === "derive" && a.deriveType === "video") ? "video" : "image";
+    /* 提示词逐字用用户原文；用户没给描述时才保留计划里的 */
+    if (spec.prompt) a.prompt = spec.prompt;
+    a.ratio = spec.ratio || a.ratio || null;
+    if (type === "video"){
+      a.duration = spec.duration != null ? spec.duration : (a.duration || null);
+      a.resolution = spec.resolution || a.resolution || null;
+    }
+    if (spec.model && spec.model.kind === type){
+      a.model = spec.model.modelId;
+      a.providerId = spec.model.providerId;
+    }
+    a.generate = !spec.noGenerate && !spec.createOnly && a.generate !== false;
+    a.refTokens = spec.refs.slice();
+  });
+  if (spec.storyboard){
+    acts.forEach(function(a){
+      if (a.type !== "storyboard" || !Array.isArray(a.shots)) return;
+      if (spec.shots != null){
+        a.shots = a.shots.slice(0, spec.shots);
+        while (a.shots.length < spec.shots)
+          a.shots.push({ title: "镜头 " + (a.shots.length + 1), type: "video",
+            prompt: spec.prompt || "" });
+      }
+      a.generate = false; /* 分镜只建节点，不自动生成 */
+    });
+  }
+  plan.actions = acts.length ? acts : [{ type: "reply" }];
+  plan.spec = spec;
+  return plan;
+}
+function isSimpleCreateOnly(plan, spec){
+  return !!spec && spec.createOnly && plan.actions.length === 1 &&
+    ["create_image","create_video"].indexOf(plan.actions[0].type) >= 0 &&
+    plan.actions[0].generate === false;
+}
+function chatReplyFor(text){
+  var t = String(text || "").trim();
+  if (/^(deepseek\s*)?(你好|您好|hi|hello|hey|在吗|早上好|下午好|晚上好)/i.test(t))
+    return "你好，我是 Nodal 的 Agent。想做图或视频就直接说，比如「生成一张橘猫在街边的图片」，我会建节点并生成；也可以让我拆分镜、优化提示词或整理画布。";
+  if (/谢谢|辛苦/.test(t)) return "不客气。需要生成图片/视频、拆分镜或优化提示词时直接告诉我。";
+  if (/(你是谁|你能做什么|怎么用|有什么功能|帮助|help)/i.test(t))
+    return "我能按你的话在画布上建图片/视频节点并生成、基于 @ 引用的节点派生、拆分镜、优化提示词、整理画布；也能查各厂商哪些大模型能用、当前设置和节点状态（问我「哪个大模型可以使用」就行，没检测过我会先检测）。没有明确生成意图时我只聊天，不会乱建节点。";
+  return "收到。这句没有明确的生成意图，我先不建节点。如果你想按这句话生成图片，回复「生成图片：」加上描述；做视频就说「生成视频：」加上描述。";
+}
 function parseAgentPlan(content){
-  var m = String(content || "").match(/\{[\s\S]*\}/);
-  if (!m) return null;
-  try {
-    var j = JSON.parse(m[0]);
-    if (!j || !Array.isArray(j.actions)) return null;
-    var okTypes = ["create_image","create_video","derive","optimize_prompt","storyboard","organize","delete","reply"];
-    j.actions = j.actions.filter(function(a){ return a && okTypes.indexOf(a.type) >= 0; });
-    if (!j.actions.length) return null;
+  var raw = String(content || "").trim();
+  if (!raw) return null;
+  /* 去掉代码块围栏与前后缀说明文字 */
+  raw = raw.replace(/```(?:json)?/gi, "").trim();
+  var okTypes = ["create_image","create_video","derive","optimize_prompt","storyboard","organize","delete","query_models","query_status","switch_model","switch_provider","reply"];
+  function normalize(j){
+    if (!j || typeof j !== "object") return null;
+    if (!Array.isArray(j.actions)){
+      if (j.type && okTypes.indexOf(j.type) >= 0) j = { reply: j.reply || "", actions: [j] };
+      else if (typeof j.reply === "string" && j.reply) j = { reply: j.reply, actions: [{ type: "reply" }] };
+      else return null;
+    }
+    j.actions = j.actions.filter(function(a){ return a && okTypes.indexOf(a.type) >= 0; })
+      .slice(0, 12)
+      .map(function(a){
+        if (a.prompt) a.prompt = String(a.prompt).slice(0, 4000);
+        if (a.title) a.title = String(a.title).slice(0, 80);
+        if (Array.isArray(a.shots)) a.shots = a.shots.slice(0, 12);
+        a.count = a.count != null ? Math.max(1, Math.min(12, +a.count || 1)) : null;
+        a.ratio = /^\d+:\d+$/.test(a.ratio || "") ? a.ratio : null;
+        a.duration = a.duration != null ? Math.max(1, Math.min(60, +a.duration || 0)) || null : null;
+        a.resolution = /^(480|720|1080)p$/.test(a.resolution || "") || /^(1K|2K|4K)$/.test(a.resolution || "") ? a.resolution : null;
+        a.model = a.model ? String(a.model).slice(0, 120) : null;
+        a.generate = a.generate === false ? false : true;
+        a.kind = ["video","image","text"].indexOf(a.kind) >= 0 ? a.kind : null;
+        a.providerId = a.providerId ? String(a.providerId).slice(0, 40) : null;
+        return a;
+      });
+    if (!j.actions.length)
+      return (typeof j.reply === "string" && j.reply)
+        ? { reply: j.reply, actions: [{ type: "reply" }] } : null;
     return j;
-  } catch(e){ return null; }
+  }
+  /* 逐个尝试平衡括号的 JSON 对象（reasoner 常在 JSON 前后带思考文字） */
+  for (var i = 0; i < raw.length; i++){
+    if (raw[i] !== "{") continue;
+    var depth = 0, inStr = false, esc = false;
+    for (var k = i; k < raw.length; k++){
+      var ch = raw[k];
+      if (inStr){
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}"){
+        depth--;
+        if (depth === 0){
+          var cand = raw.slice(i, k + 1);
+          var tries = [cand, cand.replace(/,\s*([}\]])/g, "$1")];
+          for (var ti = 0; ti < tries.length; ti++){
+            try { var plan = normalize(JSON.parse(tries[ti])); if (plan) return plan; }
+            catch(e){}
+          }
+          break;
+        }
+      }
+    }
+  }
+  return null;
 }
 function localIntent(text){
   var t = text;
+  if (isAgentQuery(t)){
+    var qk = queryKindsFor(t);
+    if (/(设置|配置|节点|画布|状态)/.test(t) && !/(模型|厂商)/.test(t))
+      return { reply: "", actions: [{ type: "query_status" }] };
+    return { reply: "", actions: qk.map(function(k){
+      return { type: "query_models", kind: k }; }) };
+  }
+  if (/(切|换|改用|切换).{0,10}(模型|厂商)/.test(t) ||
+      (/^(切到|换成|改用|切换到)/.test(t) && findModelInText(t))){
+    var sm = findModelInText(t);
+    if (sm) return { reply: "切模型先出计划卡，你确认后才改设置。",
+      actions: [{ type: "switch_model", kind: sm.kind,
+                  providerId: sm.providerId, model: sm.modelId }] };
+    return { reply: "你想切到哪个模型？说模型名，比如「切到 Seedream 4.0」，我先出计划卡确认。",
+      actions: [{ type: "reply" }] };
+  }
+  if (isChatOnly(t))
+    return { reply: chatReplyFor(t), actions: [{ type: "reply" }] };
   var sel = selectedNode();
   var refId = agentRefs[0] || (sel && sel.id);
+  var spec0 = extractUserSpec(t);
   if (/拆.*分镜|分镜/.test(t)){
-    var base = sel && sel.prompt ? sel.prompt : t.replace(/拆.*分镜|分镜/g, "").trim();
+    var base = spec0.prompt || (sel && sel.prompt ? sel.prompt : "");
+    var shotCount = spec0.shots != null ? spec0.shots : 4;
+    var shotIdx = [];
+    for (var si2 = 1; si2 <= shotCount; si2++) shotIdx.push(si2);
     return { reply: "先出分镜计划，你确认后我再建节点（不自动生成）。", actions: [{ type: "storyboard",
-      shots: [1,2,3,4].map(function(i){
+      shots: shotIdx.map(function(i){
         return { title: "镜头 " + i, type: "video",
           prompt: base + "（第 " + i + " 镜）" }; }) }] };
   }
@@ -4375,79 +5416,203 @@ function localIntent(text){
     return { reply: "删除前先确认。", actions: [{ type: "delete", nodeId: refId }] };
   if (/(派生|基于|参考.*生成|用这张|用这个)/.test(t) && refId){
     var vt = /视频|动起来|运动|镜头/.test(t);
-    return { reply: "基于引用节点派生。", actions: [{ type: "derive", nodeId: refId,
-      deriveType: vt ? "video" : "image", prompt: t }] };
+    return { reply: "基于引用节点派生，先看计划卡确认。", actions: [{ type: "derive", nodeId: refId,
+      deriveType: vt ? "video" : "image", prompt: spec0.prompt }] };
   }
   var isVideo = /视频|动起来|运动|镜头推|镜头拉|走动|跑动|飘动/.test(t);
-  return { reply: isVideo ? "建视频节点生成。" : "建图片节点生成。",
-    actions: [{ type: isVideo ? "create_video" : "create_image", prompt: t,
-      logic: logicTextFor(t) }] };
+  return { reply: spec0.createOnly ? "建节点（不生成）。" :
+      (isVideo ? "先看计划卡，确认后建视频节点生成。" : "先看计划卡，确认后建图片节点生成。"),
+    actions: [{ type: isVideo ? "create_video" : "create_image", prompt: spec0.prompt }] };
 }
-function planNeedsConfirm(plan){
-  var genCount = plan.actions.filter(function(a){
-    return ["create_image","create_video","derive"].indexOf(a.type) >= 0; }).length;
-  if (genCount > Math.max(1, +state.settings.agentBatchLimit || 6)) return true;
-  if (state.settings.agentCostConfirm !== false && genCount > 1) return true;
-  return genCount > 1 || plan.actions.some(function(a){
-    return ["storyboard","organize","delete"].indexOf(a.type) >= 0; });
+function planNeedsConfirm(plan, spec){
+  /* 权限边界：只读查询直接执行；生成/删除/批量/改设置先计划卡确认；
+     只有简单建节点（不生成）可直接执行 */
+  if (isSimpleCreateOnly(plan, spec)) return false;
+  return plan.actions.some(function(a){
+    return ["reply", "query_models", "query_status"].indexOf(a.type) < 0; });
 }
-function planSummaryItems(plan){
-  return plan.actions.map(function(a){
-    if (a.type === "storyboard") return "拆分镜建 " + (a.shots || []).length + " 个节点（不自动生成）：" +
-      (a.shots || []).map(function(x){ return x.title; }).join("、");
-    if (a.type === "organize") return "把当前层 " + layerNodes().length + " 个节点按网格排整齐";
-    if (a.type === "delete"){ var n = nodeById(a.nodeId);
-      return "删除节点「" + (n ? n.title : a.nodeId) + "」" + (n && n.confirmed ? "（已定版）" : ""); }
-    if (a.type === "create_video" || a.type === "derive"){
-      var tmp = { type: "video", duration: state.settings.defDuration || 5,
-        resolution: state.settings.defRes || "480p" };
-      var est = estimateVideoCost(tmp);
-      return (a.type === "derive" ? "派生" : "新建") + "视频节点并生成" +
-        (est.known ? "，预估 " + fmtYuan(est.total) : "");
+function actionTypeOf(a){
+  return a.type === "create_video" ||
+    (a.type === "derive" && a.deriveType === "video") ? "video" : "image";
+}
+function estimateActionCost(a){
+  var type = actionTypeOf(a);
+  if (a.generate === false) return { known: true, total: 0, note: "不生成，¥0" };
+  if (type === "video"){
+    var def = specDefaultsFor("video");
+    var tmp = { type: "video", duration: a.duration || def.duration,
+      resolution: a.resolution || def.resolution,
+      modelOverride: a.model || null, provider: a.providerId || null };
+    var est = estimateVideoCost(tmp);
+    return est.known ? { known: true, total: est.total }
+      : { known: false, note: "单价未知，以厂商账单为准" };
+  }
+  var cfg = providerCfgFor("image", a.model ? { modelOverride: a.model, provider: a.providerId } : null);
+  if (+cfg.price > 0) return { known: true, total: +cfg.price };
+  return { known: false, note: "图片单价未填，以厂商账单为准" };
+}
+function planSummaryItems(plan, spec){
+  spec = spec || plan.spec || extractUserSpec("");
+  var items = [];
+  items.push("我理解你要：" + (spec.raw || plan.reply || "按计划执行"));
+  var creates = plan.actions.filter(function(a){
+    return ["create_image","create_video","derive"].indexOf(a.type) >= 0; });
+  if (creates.length)
+    items.push("节点数量：" + creates.length + " 个" +
+      (spec.count != null ? "（你指定的）" : "（你没说数量，默认 1 个，不多建）"));
+  var totalCost = 0, costKnown = true, costNotes = [];
+  plan.actions.forEach(function(a, ai){
+    if (a.type === "storyboard"){
+      items.push("拆分镜建 " + (a.shots || []).length + " 个节点（不自动生成）" +
+        (spec.shots != null ? "，镜头数按你说的" : "，镜头数默认"));
+      (a.shots || []).forEach(function(sh){
+        items.push("· " + (sh.title || "镜头") + "提示词：「" + (sh.prompt || "") + "」");
+      });
+      return;
     }
-    return "新建图片节点并生成";
+    if (a.type === "organize"){
+      items.push("把当前层 " + layerNodes().length + " 个节点按网格排整齐，不改提示词不生成");
+      return;
+    }
+    if (a.type === "query_models" || a.type === "query_status"){
+      items.push("只读查询" + (a.type === "query_status" ? "当前设置/节点状态"
+        : kindLabel(a.kind || "video") + "可用模型") + "，不改任何东西");
+      return;
+    }
+    if (a.type === "switch_model" || a.type === "switch_provider"){
+      var sk = a.kind || "video";
+      var sp = PROVIDERS[sk] && PROVIDERS[sk][a.providerId || providerIdFor(sk)];
+      var sm2 = a.model ? findProviderModel(sk, a.providerId || providerIdFor(sk), a.model) : null;
+      items.push("改设置：" + kindLabel(sk) + "切到厂商「" + (sp ? sp.label : a.providerId) + "」" +
+        (a.model ? "、模型「" + (sm2 ? sm2.label : a.model) + "」" : "") +
+        "，确认后才改，不生成不扣费");
+      return;
+    }
+    if (a.type === "delete"){ var n = nodeById(a.nodeId);
+      items.push("删除节点「" + (n ? n.title : a.nodeId) + "」" +
+        (n && n.confirmed ? "（已定版）" : "") + "，不建新节点");
+      return;
+    }
+    if (a.type === "optimize_prompt"){
+      var t = nodeById(a.nodeId);
+      items.push("优化「" + (t ? t.title : "选中节点") + "」的提示词（你明确要求的），" +
+        "优化后先给对比、你点应用才写回");
+      return;
+    }
+    var type = actionTypeOf(a);
+    var def = specDefaultsFor(type);
+    var ratio = a.ratio || def.ratio;
+    var model = a.model || def.model;
+    var head = (creates.length > 1 ? "第 " + (ai + 1) + " 个：" : "") +
+      (a.type === "derive" ? "派生" : "新建") + (type === "video" ? "视频" : "图片") +
+      "节点" + (a.generate === false ? "（只建不生成）" : "并生成");
+    items.push(head);
+    items.push("提示词原文：「" + (a.prompt || "（空）") + "」不改写不扩写");
+    if (spec.keep) items.push("保留什么：" + spec.keep);
+    if (spec.change) items.push("改变什么：" + spec.change);
+    var param = "比例 " + ratio + (spec.ratio ? "（你指定的）" : "（默认）");
+    if (type === "video")
+      param += "，时长 " + (a.duration || def.duration) + " 秒" +
+        (spec.duration != null ? "（你指定的）" : "（默认）") +
+        "，清晰度 " + (a.resolution || def.resolution) +
+        (spec.resolution ? "（你指定的）" : "（默认）");
+    param += "，模型 " + model + (spec.model ? "（你指定的）" : "（当前默认）");
+    items.push(param);
+    if (a.refTokens && a.refTokens.length)
+      items.push("引用：" + a.refTokens.map(function(k){
+        var u = nodeById(agentRefs[k - 1]);
+        return "@" + k + (u ? "「" + u.title + "」" : "（找不到）");
+      }).join("、") + "，按你写的 @ 原样连");
+    else items.push("引用：无");
+    var est = estimateActionCost(a);
+    if (est.known) totalCost += est.total;
+    else { costKnown = false; if (est.note) costNotes.push(est.note); }
   });
+  if (creates.length)
+    items.push("预计费用：" + (costKnown ? fmtYuan(totalCost)
+      : (totalCost > 0 ? "至少 " + fmtYuan(totalCost) + "，" : "") +
+        (costNotes[0] || "以厂商账单为准")));
+  return items;
 }
-function executePlan(plan, confirmed){
-  logEvent("info", "Agent", "执行计划：" + plan.actions.map(function(a){ return a.type; }).join(","));
-  plan.actions.forEach(function(a){
+function applyActionToNode(n, a, spec){
+  var type = n.type;
+  var def = specDefaultsFor(type);
+  n.ratio = a.ratio || def.ratio;
+  if (type === "video"){
+    n.duration = a.duration || def.duration;
+    n.resolution = a.resolution || def.resolution;
+  }
+  if (a.model) n.modelOverride = a.model;
+  if (a.providerId) n.provider = a.providerId;
+  /* 提示词原文整段进其他要求，不分框拆分重排；保留/改变填两框 */
+  setNodePrompt(n, a.prompt || "", false);
+  if (spec && (spec.keep || spec.change)) setKeepChange(n, spec.keep, spec.change);
+  n.agentStrict = true; /* 生成时不加逻辑扩写/前后缀，原文发送 */
+  n.logic = "";
+  /* 只连用户写了的 @，原样对应；没写的引用一律不连 */
+  var linked = [], missed = [];
+  (a.refTokens || []).forEach(function(k){
+    var id = agentRefs[k - 1];
+    var u = id && nodeById(id);
+    if (u && (u.layerId || null) === currentLayerId() && u.type !== "group" &&
+        n.refs.indexOf(id) < 0){
+      n.refs.push(id); linked.push("@" + k + "「" + u.title + "」");
+    } else if (u && n.refs.indexOf(id) >= 0) linked.push("@" + k + "「" + u.title + "」");
+    else missed.push("@" + k);
+  });
+  if (linked.length) syncPrompt(n);
+  return { linked: linked, missed: missed };
+}
+function executePlan(plan, confirmed, spec){
+  if (!plan || !Array.isArray(plan.actions)) return;
+  spec = spec || plan.spec || extractUserSpec("");
+  var actions = plan.actions.slice(0, 12);
+  logEvent("info", "Agent", "执行计划：" + actions.map(function(a){ return a.type; }).join(","));
+  var done = [], failed = [], created = [];
+  actions.forEach(function(a){
     if (a.type === "reply") return;
     if (a.type === "create_image" || a.type === "create_video"){
       var type = a.type === "create_video" ? "video" : "image";
       var c = viewCenterWorld();
-      var spot = findFreeSpot(c.x - 150, c.y - 120);
+      var spot = findFreeSpot(c.x - 150 + created.length * 360, c.y - 120);
       var n = createNode(type, spot.x, spot.y);
       if (a.title) n.title = a.title;
-      setNodePrompt(n, a.prompt || "", true);
-      n.logic = a.logic || logicTextFor(n.prompt);
-      agentRefs.forEach(function(id){
-        var u = nodeById(id);
-        if (u && (u.layerId || null) === currentLayerId() && u.type !== "group") addRef(n, id);
-      });
+      var link = applyActionToNode(n, a, spec);
       n.expanded = true;
       selected = {}; selected[n.id] = true;
       renderAll(); save();
-      pushAgent("agent", "", { kind: "result", nodeId: n.id,
-        logic: state.settings.logicExpand === false ? "" : n.logic });
-      generate(n, { skipCostConfirm: !!confirmed });
+      created.push(n);
+      pushAgent("agent", "", { kind: "result", nodeId: n.id, logic: "" });
+      done.push("建了" + (type === "video" ? "视频" : "图片") + "节点「" + n.title + "」" +
+        (link.linked.length ? "，引用 " + link.linked.join("、") : "") +
+        (a.generate === false ? "，只建不生成" : "，已提交生成"));
+      if (link.missed.length)
+        failed.push("引用 " + link.missed.join("、") + " 没连上：节点不在当前层或已删除");
+      if (a.generate !== false) generate(n, { skipCostConfirm: !!confirmed });
     }
     else if (a.type === "derive"){
       var up = nodeById(a.nodeId) || selectedNode() || nodeById(agentRefs[0]);
-      if (!up){ pushAgent("agent", "没找到要派生的节点，先选中或 @ 一个。"); return; }
+      if (!up){ failed.push("派生没做：没找到要派生的节点，先选中或 @ 一个"); return; }
       var dn = deriveNode(up, a.deriveType === "video" ? "video" : "image");
-      if (a.prompt){
-        var keep = dn.prompt;
-        setNodePrompt(dn, a.prompt + (keep ? " " + keep : ""), true);
-      }
-      dn.logic = a.logic || logicTextFor(dn.prompt);
+      /* 派生默认连上游；用户写了 @ 时以 @ 为准，不额外连别的 */
+      if (a.refTokens && a.refTokens.length)
+        dn.refs = dn.refs.filter(function(id){
+          return a.refTokens.some(function(k){ return agentRefs[k - 1] === id; }); });
+      var link2 = applyActionToNode(dn, a, spec);
       renderAll(dn.id); save();
-      pushAgent("agent", "", { kind: "result", nodeId: dn.id, logic: dn.logic });
-      if (a.prompt) generate(dn, { skipCostConfirm: !!confirmed });
+      created.push(dn);
+      pushAgent("agent", "", { kind: "result", nodeId: dn.id, logic: "" });
+      done.push("从「" + up.title + "」派生了「" + dn.title + "」" +
+        (a.generate === false ? "，只建不生成" : "，已提交生成"));
+      if (link2.missed.length)
+        failed.push("引用 " + link2.missed.join("、") + " 没连上：节点不在当前层或已删除");
+      if (a.generate !== false) generate(dn, { skipCostConfirm: !!confirmed });
     }
     else if (a.type === "optimize_prompt"){
       var t = nodeById(a.nodeId) || selectedNode();
-      if (!t){ pushAgent("agent", "先选中一个节点，我再优化它的提示词。"); return; }
+      if (!t){ failed.push("优化没做：先选中一个节点"); return; }
       pushAgent("agent", "", { kind: "optimize", nodeId: t.id, before: t.prompt, after: a.prompt || t.prompt });
+      done.push("优化对比已出，等你点应用才写回「" + t.title + "」");
     }
     else if (a.type === "storyboard"){
       var shots = a.shots || [];
@@ -4457,16 +5622,17 @@ function executePlan(plan, confirmed){
         var sn = createNode(sh.type === "image" ? "image" : "video",
           base.x - 150 + i * 360, base.y - 120);
         sn.title = sh.title || ("镜头 " + (i + 1));
-        setNodePrompt(sn, sh.prompt || "", true);
-        sn.logic = logicTextFor(sn.prompt);
-        if (prev) addRef(sn, prev.id);
-        prev = sn;
+        setNodePrompt(sn, sh.prompt || "", false);
+        if (spec.keep || spec.change) setKeepChange(sn, spec.keep, spec.change);
+        sn.agentStrict = true; sn.logic = "";
+        if (prev) sn.refs.push(prev.id);
+        prev = sn; created.push(sn);
       });
       renderAll(); save(); fitView();
-      pushAgent("agent", "分镜节点建好了（" + shots.length + " 个），没有自动生成，你逐个确认提示词再生成。");
+      done.push("分镜建了 " + shots.length + " 个节点，没有自动生成");
     }
     else if (a.type === "organize"){
-      var nodes = layerNodes().slice().sort(function(x, y){ return x.y - y.y || x.x - y.x; });
+      var nodes = layerNodes().slice().sort(function(x, y){ return x.y - y.y || x.x - x.x; });
       var cols = Math.max(1, Math.ceil(Math.sqrt(nodes.length)));
       var origin = nodes.length ? { x: Math.min.apply(null, nodes.map(function(n){ return n.x; })),
         y: Math.min.apply(null, nodes.map(function(n){ return n.y; })) } : { x: 0, y: 0 };
@@ -4475,25 +5641,144 @@ function executePlan(plan, confirmed){
         n.y = origin.y + Math.floor(i / cols) * 420;
       });
       renderAll(); save(); fitView();
-      pushAgent("agent", "当前层已按网格排好。");
+      done.push("当前层 " + nodes.length + " 个节点已按网格排好");
+    }
+    else if (a.type === "query_models"){
+      agentQueryReply("", [a.kind || "video"]);
+      done.push("已查询" + kindLabel(a.kind || "video") + "可用模型（只读）");
+    }
+    else if (a.type === "query_status"){
+      pushAgent("agent", agentStatusReport());
+      done.push("已查询当前设置/节点状态（只读）");
+    }
+    else if (a.type === "switch_model" || a.type === "switch_provider"){
+      var sk2 = a.kind || "video";
+      var pid = a.providerId || providerIdFor(sk2);
+      if (!PROVIDERS[sk2] || !PROVIDERS[sk2][pid]){
+        failed.push("切换没做：不认识的厂商 " + pid); return;
+      }
+      state.settings.providerActive[sk2] = pid;
+      if (a.model){
+        var live2 = state.settings.providerCfg[sk2][pid];
+        live2.model = a.model;
+        var mm = findProviderModel(sk2, pid, a.model);
+        if (mm && mm.price) live2.price = mm.price;
+      }
+      syncLegacyFromProviders(); save();
+      buildSettingsUI(); switchSettingsTab(currentSettingsTab);
+      if (typeof renderEditor === "function") renderEditor();
+      done.push("已切换" + kindLabel(sk2) + "厂商为「" + PROVIDERS[sk2][pid].label + "」" +
+        (a.model ? "、模型「" + ((findProviderModel(sk2, pid, a.model) || {}).label || a.model) + "」" : ""));
+      logEvent("info", "Agent", "用户确认后切换" + kindLabel(sk2) + "厂商/模型：" +
+        PROVIDERS[sk2][pid].label + " / " + (a.model || ""));
+      scheduleAutoDetect(sk2);
     }
     else if (a.type === "delete"){
       var dn2 = nodeById(a.nodeId) || selectedNode();
-      if (!dn2){ pushAgent("agent", "没找到要删除的节点。"); return; }
+      if (!dn2){ failed.push("删除没做：没找到要删除的节点"); return; }
       deleteNodes([dn2.id]);
-      pushAgent("agent", "已删除「" + dn2.title + "」，画布底部可撤销。");
+      done.push("已删除「" + dn2.title + "」，画布底部可撤销");
     }
   });
-}
-function handleAgentPlan(plan, viaLocal, note){
-  if (plan.reply) pushAgent("agent", plan.reply + (note ? "\n" + note : ""));
-  else if (note) pushAgent("agent", note);
-  if (planNeedsConfirm(plan)){
-    pushAgent("agent", "", { kind: "plan", title: "执行计划（先确认）",
-      items: planSummaryItems(plan), plan: plan });
-  } else {
-    executePlan(plan, false);
+  /* 执行后逐项对照汇报（纯只读查询不刷对照报告，查询结果本身就是汇报） */
+  var onlyQuery = actions.every(function(a){
+    return ["reply","query_models","query_status"].indexOf(a.type) >= 0; });
+  if (!onlyQuery && (done.length || failed.length)){
+    var lines = ["做完了，对照你的要求："];
+    var creates = actions.filter(function(a){
+      return ["create_image","create_video","derive"].indexOf(a.type) >= 0; });
+    if (creates.length){
+      lines.push("· 数量：你要 " + (spec.count != null ? spec.count : 1) +
+        " 个，建了 " + created.length + " 个");
+      lines.push("· 提示词原文：「" + (spec.prompt || creates[0].prompt || "") +
+        "」，未改写未扩写");
+      if (spec.keep) lines.push("· 保留什么：" + spec.keep);
+      if (spec.change) lines.push("· 改变什么：" + spec.change);
+      var a0 = creates[0], type0 = actionTypeOf(a0), def0 = specDefaultsFor(type0);
+      lines.push("· 比例 " + (a0.ratio || def0.ratio) +
+        (spec.ratio ? "（你指定的）" : "（默认）") +
+        (type0 === "video" ? "，时长 " + (a0.duration || def0.duration) + " 秒" +
+          (spec.duration != null ? "（你指定的）" : "（默认）") : "") +
+        "，模型 " + (a0.model || def0.model) +
+        (spec.model ? "（你指定的）" : "（当前默认）"));
+      lines.push("· 引用：" + (spec.refs.length
+        ? spec.refs.map(function(k){ return "@" + k; }).join("、") : "无"));
+      lines.push("· 生成：" + (creates.some(function(a){ return a.generate !== false; })
+        ? "已提交生成，结果出来看节点" : "按要求只建节点、没生成"));
+    }
+    done.forEach(function(d){ lines.push("· " + d); });
+    failed.forEach(function(f){ lines.push("· 没做到：" + f); });
+    pushAgent("agent", lines.join("\n"));
   }
+}
+function handleAgentPlan(plan, viaLocal, note, text){
+  /* 硬闸：无明确意图时，任何来源的计划都不许建节点/生成 */
+  if (text != null && isChatOnly(text) && !isAgentQuery(text) &&
+      plan.actions.some(function(a){
+        return ["reply", "query_models", "query_status"].indexOf(a.type) < 0; })){
+    logEvent("warn", "Agent", "无明确生成意图，拦截建节点计划，只回复");
+    plan = { reply: chatReplyFor(text), actions: [{ type: "reply" }] };
+    note = "";
+  }
+  var spec = text != null ? extractUserSpec(text) : (plan.spec || extractUserSpec(""));
+  plan = enforcePlanSpec(plan, spec);
+  if (!plan.actions.some(function(a){ return a.type !== "reply"; })){
+    if (plan.reply) pushAgent("agent", plan.reply + (note ? "\n" + note : ""));
+    else if (note) pushAgent("agent", note);
+    return;
+  }
+  if (planNeedsConfirm(plan, spec)){
+    if (plan.reply) pushAgent("agent", plan.reply + (note ? "\n" + note : ""));
+    else if (note) pushAgent("agent", note);
+    pushAgent("agent", "", { kind: "plan", title: "执行计划（确认后才执行）",
+      items: planSummaryItems(plan, spec), plan: plan, spec: spec });
+  } else {
+    /* 简单建节点直接执行，并在对话里报清做了什么 */
+    executePlan(plan, false, spec);
+  }
+}
+/* 聊天模式：走文本模型正常对话，绝不建节点；没 Key 本地简短回复 */
+function agentChatReply(text){
+  var textCfg = providerCfgFor("text");
+  if (state.settings.agentPreferLocal || providerKeyMissing(textCfg)){
+    pushAgent("agent", chatReplyFor(text) +
+      (providerKeyMissing(textCfg) ? "\n（还没填文本模型 Key，填了 DeepSeek 等就能正常聊天；设置 → Agent 页顶部）" : ""));
+    return;
+  }
+  pushAgent("agent", "思考中…");
+  var thinkingIdx = agentMsgs.length - 1;
+  var history = agentMsgs.slice(0, thinkingIdx).filter(function(m){
+    return (m.role === "user" || m.role === "agent") && m.text && m.text !== "思考中…";
+  }).slice(-10).map(function(m){
+    return { role: m.role === "user" ? "user" : "assistant", content: String(m.text).slice(0, 2000) };
+  });
+  var messages = [{ role: "system", content:
+    "你是 Nodal（节点式 AI 图片/视频生成工具）里的 Agent 助手，正常聊天、答疑、讨论剧情和创意。" +
+    "你有权限知道当前状态，下面上下文里有各厂商是否填 Key、当前模型、检测到的能用/不能用模型、画布节点与设置，" +
+    "问模型有没有就按上下文直接回答，绝不要说查不到或没有接口；上下文里没有 Key 明文，也不要索要 Key。" +
+    "这一轮用户没有下生成指令：只对话回复，不要声称已建节点或已生成；如果话题适合生成，可以建议用户说「生成一张…」。" +
+    "回复简洁自然，用中文。\n当前状态上下文：" + JSON.stringify(agentContext()) }].concat(history);
+  if (!history.length || history[history.length-1].content !== text)
+    messages.push({ role: "user", content: text });
+  var req;
+  try { req = buildChatRequest(text, { chat: true, messages: messages }); }
+  catch(e){
+    agentMsgs.splice(thinkingIdx, 1);
+    pushAgent("agent", chatReplyFor(text) + "\n（聊天模型没配好：" + e.message + "）");
+    return;
+  }
+  providerHeaders(req.cfg).then(function(headers){
+    return apiJsonRetry(req.url, { method: "POST", headers: headers, body: JSON.stringify(req.body) });
+  }).then(function(j){
+    var msg = j && j.choices && j.choices[0] && j.choices[0].message;
+    var content = msg && (msg.content || msg.reasoning_content);
+    agentMsgs.splice(thinkingIdx, 1);
+    pushAgent("agent", String(content || "").trim() || chatReplyFor(text));
+  }).catch(function(err){
+    agentMsgs.splice(thinkingIdx, 1);
+    pushAgent("agent", chatReplyFor(text) + "\n（聊天模型调用失败：" +
+      String(err.message || err).slice(0, 120) + "，没有执行任何操作）");
+  });
 }
 function agentSend(){
   if (!state.workflows.length){ toast("先新建一个项目，Agent 才能往画布里建节点", true); return; }
@@ -4503,10 +5788,18 @@ function agentSend(){
   ta.value = "";
   pushAgent("user", text);
   logEvent("info", "Agent", "指令：" + text.slice(0, 80));
+  if (isAgentQuery(text)){
+    agentQueryReply(text);
+    agentRefs = []; return;
+  }
+  if (isChatOnly(text)){
+    agentChatReply(text);
+    agentRefs = []; return;
+  }
   var textCfg = providerCfgFor("text");
   if (state.settings.agentPreferLocal || providerKeyMissing(textCfg)){
     handleAgentPlan(localIntent(text), true,
-      state.settings.agentPreferLocal ? "（设置里开了优先本地解析）" : "（文本厂商未填 Key，走了本地解析）");
+      state.settings.agentPreferLocal ? "（设置里开了优先本地解析）" : "（文本厂商未填 Key，走了本地解析）", text);
     agentRefs = []; return;
   }
   pushAgent("agent", "思考中…");
@@ -4515,29 +5808,41 @@ function agentSend(){
   try { chatReq = buildChatRequest(text); }
   catch(e){
     agentMsgs.splice(thinkingIdx, 1);
-    handleAgentPlan(localIntent(text), true, "（" + e.message + "，走了本地解析）");
+    handleAgentPlan(localIntent(text), true, "（" + e.message + "，走了本地解析）", text);
     agentRefs = []; return;
   }
   providerHeaders(chatReq.cfg).then(function(headers){
     return apiJsonRetry(chatReq.url, { method: "POST", headers: headers,
       body: JSON.stringify(chatReq.body) });
   }).then(function(j){
-    var content = j && j.choices && j.choices[0] && j.choices[0].message &&
-      j.choices[0].message.content;
+    var msg = j && j.choices && j.choices[0] && j.choices[0].message;
+    /* reasoner 的正文可能在 reasoning_content，content 为空时也要读 */
+    var content = msg && (msg.content || msg.reasoning_content);
     var plan = parseAgentPlan(content);
     agentMsgs.splice(thinkingIdx, 1);
     if (!plan){
-      logEvent("warn", "Agent", "文本模型返回不是合法 JSON 计划，降级本地解析");
-      handleAgentPlan(localIntent(text), true, "（文本模型没给出合法计划，走了本地解析）");
+      var snippet = String(content || "").replace(/\s+/g, " ").slice(0, 120);
+      logEvent("warn", "Agent", "文本模型返回不是合法 JSON 计划：" + snippet);
+      if (hasExplicitIntent(text))
+        handleAgentPlan(localIntent(text), true,
+          "（文本模型没给出合法计划，已按你的明确指令走本地解析。模型原话：" + snippet + "）", text);
+      else
+        pushAgent("agent", "文本模型没给出合法计划，我没有执行任何操作。模型原话：" +
+          (snippet || "（空）") + "。把指令说明确一点再试，比如「生成一张……」。");
     } else {
-      handleAgentPlan(plan, false, "");
+      handleAgentPlan(plan, false, "", text);
     }
     agentRefs = [];
   }).catch(function(err){
     agentMsgs.splice(thinkingIdx, 1);
     logEvent("error", "Agent", "文本模型调用失败：" + String(err.message || err).slice(0, 200));
-    handleAgentPlan(localIntent(text), true,
-      "（文本模型调用失败：" + String(err.message || err).slice(0, 120) + "，走了本地解析）");
+    if (hasExplicitIntent(text))
+      handleAgentPlan(localIntent(text), true,
+        "（文本模型调用失败：" + String(err.message || err).slice(0, 120) +
+        "，已按你的明确指令走本地解析）", text);
+    else
+      pushAgent("agent", "文本模型调用失败，我没有执行任何操作。原因：" +
+        String(err.message || err).slice(0, 160));
     agentRefs = [];
   });
 }
@@ -4548,19 +5853,25 @@ function agentMaybePicker(){
   var m = ta.value.slice(0, pos).match(/@([^\s@]*)$/);
   if (!m){ closePicker(); return; }
   var kw = m[1];
-  var items = layerNodes().filter(function(u){
-    return u.type !== "group" && agentRefs.indexOf(u.id) < 0 && (!kw || u.title.indexOf(kw) >= 0);
+  var allAgent = layerNodes().filter(function(u){ return u.type !== "group"; });
+  var items = allAgent.filter(function(u){
+    return !kw || u.title.indexOf(kw) >= 0;
   });
   var box = document.getElementById("atpicker");
   var rect = ta.getBoundingClientRect();
   box.style.left = Math.max(8, Math.min(rect.left, innerWidth - 260)) + "px";
   box.style.top = Math.max(8, rect.top - Math.min(308, 60 + items.length * 50) - 8) + "px";
   box.innerHTML = (items.length ? items.map(function(u){
-    var thumb = u.media && u.type === "image" ? '<img src="' + u.media + '" alt="">'
+    var thumb = u.media && u.type === "image" ? '<img src="' + mediaSrc(u.media) + '" alt="">'
       : '<span class="rv">' + icon(u.type) + '</span>';
+    var refIdx = agentRefs.indexOf(u.id);
+    var meta = refIdx >= 0 ? "已引用 @" + (refIdx + 1) + " · 点击再次插入编号"
+      : (u.media ? (u.confirmed ? "已定版" : "未定版") : "空节点");
     return '<button data-apick="' + u.id + '">' + thumb + '<span class="ptitle">' + esc(u.title) +
-      '</span><span class="pmeta">' + (u.media ? (u.confirmed ? "已定版" : "未定版") : "空节点") + '</span></button>';
-  }).join("") : '<div class="none">当前层没有可引用的节点（@ 只在同一层内）。</div>') +
+      '</span><span class="pmeta">' + meta + '</span></button>';
+  }).join("") : '<div class="none">' + (allAgent.length
+      ? "没有匹配「" + esc(kw) + "」的节点，删掉关键词看全部。"
+      : "当前层没有可引用的节点（@ 只在同一层内），先新建或上传一个。") + '</div>') +
     '<button data-apick="__upload" class="up">' + icon("upload") + '<span>上传图片/视频并引用</span></button>';
   box.style.display = "block";
   picker.open = true; picker.nodeId = "__agent";
@@ -4604,7 +5915,10 @@ var SETTINGS_SCHEMA = [
     hint:"节点里改一次比例会自动更新这里；也可填任意比例如 5:4" },
   { cat:"gen", key:"defRatioVid", label:"视频默认比例", type:"ratio", allowAdaptive:true,
     hint:"节点里改一次比例会自动更新这里；图片与视频互不影响" },
-  { cat:"gen", key:"defRes", label:"视频默认清晰度", type:"select", options:["480p","720p","1080p"] },
+  { cat:"gen", key:"defResImg", label:"图片默认清晰度", type:"select", options:["1K","2K","4K"],
+    hint:"节点里选一次会自动更新这里，后面新建图片默认这个画质" },
+  { cat:"gen", key:"defResVid", label:"视频默认清晰度", type:"select", options:["480p","720p","1080p"],
+    hint:"节点里选一次会自动更新这里，后面新建视频默认这个画质；切模型不改" },
   { cat:"gen", key:"defDuration", label:"视频默认时长", type:"number", min:4, max:30, step:1, unit:"秒" },
   { cat:"gen", key:"defAudio", label:"视频默认生成声音", type:"check" },
   { cat:"gen", key:"negPrompt", label:"默认负面提示词", type:"textarea",
@@ -4779,7 +6093,9 @@ function vendorBlockHtml(kind){
     '<div class="vendorhead"><span>' + title + '</span>' +
     '<select data-vendoractive="' + kind + '" aria-label="' + title + '">' + opts + '</select>' +
     '<button type="button" class="smallbtn" data-vendortest="' + kind + '">测试连接</button>' +
-    '<button type="button" class="smallbtn" data-modeldetect="' + kind + '">检测已开通模型</button></div>' +
+    '<button type="button" class="smallbtn" data-modeldetect="' + kind + '"' +
+    (Object.keys(modelDetectInFlight).some(function(k){ return k.indexOf(kind + ":") === 0; })
+      ? ' disabled>检测中…</button></div>' : '>检测已开通模型</button></div>') +
     '<p class="vendor-note">' + esc(p.note) + '</p>';
   if (active === "kling"){
     html += fld("AccessKey", "ak", "text", "可灵开放平台 AccessKey");
@@ -4790,6 +6106,11 @@ function vendorBlockHtml(kind){
     html += fld("API Key（可选）", "key", "password", "模板里可用 {{key}} 以外的方式在请求头里填");
   }
   html += fld("Base URL", "base", "text", p.base || "https://…");
+  html += '<div class="setrow" data-search="' + esc((title + "连接方式 本地代理 跨域").toLowerCase()) + '">' +
+    '<div class="opttext"><span>连接方式</span><small>' + esc(proxyRouteHint(
+      Object.assign({}, cfg, { _id: active, _kind: kind }))) + '</small></div>' +
+    '<div class="setctl"><button type="button" class="smallbtn" data-proxyallow="' + kind +
+    '">确认放行自定义域名</button></div></div>';
   var models = providerModels(kind, active);
   if (models.length){
     var inList = models.concat(detectedExtraModels(kind, active))
@@ -4801,7 +6122,7 @@ function vendorBlockHtml(kind){
     var availHint = avail
       ? "已检测（" + new Date(avail.at).toLocaleString() + "）：选项只放能用的。能用的：" +
         (usableNames.length ? usableNames.join("、") : "（无）")
-      : "点上方「检测已开通模型」用 Key 查哪些能真正使用，选项只放能用的";
+      : "填 Key 后会自动后台检测哪些能真正使用，选项只放能用的；也可点上方按钮手动重检";
     html += '<div class="setrow" data-search="' + esc((title + "模型选择 已开通 检测").toLowerCase()) + '">' +
       '<div class="opttext"><span>模型选择</span><small>' + esc(availHint) +
       (rec ? "；当前模型不能用，可切到「" + esc(rec.label) + "」" : "") +
@@ -4857,7 +6178,8 @@ function presetsHtml(){
 function customOptionsHtml(){
   var allFields = PF_FIELDS.filter(function(f){ return f.key !== "other"; })
     .map(function(f){ return { key: f.key, label: "图片·" + f.label }; })
-    .concat(VID_FIELDS.filter(function(f){ return f.key !== "other"; })
+    .concat(VID_FIELDS.filter(function(f){
+        return f.key !== "other" && f.key !== "keep" && f.key !== "change"; })
       .map(function(f){ return { key: f.key, label: "视频·" + f.label }; }));
   var rows = (state.settings.customPromptOptions || []).map(function(c, i){
     var fl = allFields.filter(function(f){ return f.key === c.field; })[0];
@@ -4953,6 +6275,7 @@ function bindSettingsUI(){
         catch(e){ toast(e.message + "，已保留原值", true); el.value = state.settings[key] || ""; return; }
       }
       state.settings[key] = v;
+      if (key === "defResVid") state.settings.defRes = v; /* 画质记忆与设置同步 */
       if (key === "defPromptMode") state.settings.lastPromptMode = v;
       logEvent("info", "设置", "修改 " + (item ? item.label : key));
       afterSettingsChange();
@@ -4998,6 +6321,7 @@ function bindSettingsUI(){
       logEvent("info", "设置", kind + " 厂商切换为 " + PROVIDERS[kind][el.value].label);
       buildSettingsUI(); afterSettingsChange();
       switchSettingsTab(currentSettingsTab);
+      scheduleAutoDetect(kind); /* 切厂商自动检测 */
     });
   });
   document.querySelectorAll("[data-vendormodel]").forEach(function(el){
@@ -5013,9 +6337,10 @@ function bindSettingsUI(){
       var m = findProviderModel(kind, active, el.value);
       cfg.model = el.value;
       if (m && m.price != null) cfg.price = m.price;
-      if (m && m.res && kind === "video") state.settings.defRes = m.res;
+      /* 切模型不改画质记忆（defResVid 保持用户选的） */
       logEvent("info", "设置", kind + " 模型切换为 " + (m ? m.label : el.value));
       buildSettingsUI(); afterSettingsChange(); switchSettingsTab(currentSettingsTab);
+      scheduleAutoDetect(kind); /* 切模型自动检测（缓存有结论则不重探） */
       if (m && m.warn) toast("「" + m.label + "」" + m.warn + "，没开通生成会报错");
     });
   });
@@ -5035,13 +6360,44 @@ function bindSettingsUI(){
       document.querySelectorAll('[data-vendor="' + kind + '"][data-vkey="' + vkey + '"]')
         .forEach(function(o){ if (o !== el) o.value = v; });
       afterSettingsChange();
+      if (["key","ak","sk","base","model"].indexOf(vkey) >= 0)
+        scheduleAutoDetect(kind, 400); /* 填/改 Key 自动检测 */
+    });
+    /* 输入中防抖：停手 2 秒先落值再自动检测，不用等失焦 */
+    el.addEventListener("input", function(){
+      var kind = el.dataset.vendor, vkey = el.dataset.vkey;
+      if (["key","ak","sk","base","model"].indexOf(vkey) < 0) return;
+      if (el._autoDetectTimer) clearTimeout(el._autoDetectTimer);
+      el._autoDetectTimer = setTimeout(function(){
+        var active = state.settings.providerActive[kind];
+        var cfg = state.settings.providerCfg[kind][active];
+        var v = el.value.trim();
+        if (vkey === "base") v = normalizeBaseUrl(active, v);
+        if (cfg[vkey] === v) return;
+        cfg[vkey] = v;
+        document.querySelectorAll('[data-vendor="' + kind + '"][data-vkey="' + vkey + '"]')
+          .forEach(function(o){ if (o !== el) o.value = v; });
+        afterSettingsChange();
+        scheduleAutoDetect(kind, 200);
+      }, 2000);
     });
   });
   document.querySelectorAll("[data-vendortest]").forEach(function(el){
     el.addEventListener("click", function(){ testVendor(el.dataset.vendortest); });
   });
+  document.querySelectorAll("[data-proxyallow]").forEach(function(el){
+    el.addEventListener("click", function(){
+      var kind = el.dataset.proxyallow;
+      var cfg = providerCfgFor(kind);
+      var host = "";
+      try { host = new URL(String(cfg._id === "custom" ? (cfg.submitUrl || cfg.base) : cfg.base)).hostname; } catch(e){}
+      if (host && proxyHostWhitelisted(host)) toast(host + " 是已知厂商白名单域名，已自动走本地代理");
+      else if (confirmCustomProxyHost(cfg)){ toast("已放行 " + host + " 经本地代理转发"); buildSettingsUI(); switchSettingsTab(currentSettingsTab); }
+      else toast("未放行：自定义域名将直连，可能被跨域拦截", true);
+    });
+  });
   document.querySelectorAll("[data-modeldetect]").forEach(function(el){
-    el.addEventListener("click", function(){ detectModels(el.dataset.modeldetect); });
+    el.addEventListener("click", function(){ detectModels(el.dataset.modeldetect, { force: true }); });
   });
   document.querySelectorAll("[data-modelshowall]").forEach(function(el){
     el.addEventListener("change", function(){
@@ -5068,6 +6424,7 @@ function bindSettingsUI(){
       cfg.model = pr.model; cfg.price = pr.price || 0;
       buildSettingsUI(); afterSettingsChange(); switchSettingsTab(currentSettingsTab);
       toast("已应用预设「" + pr.name + "」到" + pr.kind + "当前厂商");
+      scheduleAutoDetect(pr.kind);
     });
   });
   document.querySelectorAll("[data-presetdel]").forEach(function(el){
@@ -5136,6 +6493,7 @@ function testVendor(kind){
   function show(ok, msg){ document.querySelectorAll('[data-vendortestresult="' + kind + '"]')
     .forEach(function(box){ box.className = "testline " + (ok ? "ok" : "bad"); box.textContent = msg; }); }
   if (providerKeyMissing(cfg)){ show(false, "先填 Key 再测试。"); return; }
+  confirmCustomProxyHost(cfg);
   show(true, "正在连接 " + PROVIDERS[kind][cfg._id].label + "（" + cfgBase(cfg) + "）…");
   /* 探活不用 /models：实测方舟 /api/v3/models 的 OPTIONS 404 且无 CORS 头，
      浏览器必 Failed to fetch；而 chat/completions 等生成接口 OPTIONS 200
@@ -5181,7 +6539,7 @@ function testVendor(kind){
   var url = null;
   if (cfg._id === "runway") url = cfgBase(cfg) + "/organization";
   else if (cfg._id === "luma") url = cfgBase(cfg) + "/generations?limit=1";
-  else if (cfg._id === "custom") url = fillTemplate(cfg.submitUrl, { model: cfg.model });
+  else if (cfg._id === "custom") url = proxyUrlFor(fillTemplate(cfg.submitUrl, { model: cfg.model }));
   if (!url){
     show(true, PROVIDERS[kind][cfg._id].label + " 没有无副作用的探活接口，配置已保存，生成一次即验证（失败会原样报错）。");
     return;
@@ -5330,7 +6688,7 @@ function bindDataButtons(){
     }
     showConfirm("退出程序？后台服务会关掉，这个页面也将无法刷新（数据已存在浏览器里，不丢）。",
       "退出", function(){
-        fetch("/__exit", { method: "POST" }).then(function(){
+        fetch("/__exit", { method: "POST", headers: { "X-Nodal-Client": "1" } }).then(function(){
           document.body.innerHTML = '<div style="padding:40px;font:16px sans-serif">' +
             '程序已退出，可以关掉这个页签。下次双击「Nodal.exe」重新进入。</div>';
         }).catch(function(){
@@ -5352,12 +6710,13 @@ function exportProject(all){
   var withKey = ewk ? ewk.checked : !!state.settings.exportWithKey;
   var settings = JSON.parse(JSON.stringify(state.settings));
   if (!withKey){
-    settings.key = "";
+    settings.key = ""; settings.customHeaders = "";
     ["video","image","text"].forEach(function(kind){
       Object.keys(settings.providerCfg[kind]).forEach(function(id){
         settings.providerCfg[kind][id].key = "";
         settings.providerCfg[kind][id].ak = "";
         settings.providerCfg[kind][id].sk = "";
+        settings.providerCfg[kind][id].headers = "";
       });
     });
   }
@@ -5389,8 +6748,11 @@ document.getElementById("importInput").addEventListener("change", function(e){
   var file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
+  if (file.size > 64 * 1024 * 1024){ toast("导入文件超过 64MB，已拒绝", true); return; }
   file.text().then(function(text){
-    var d = JSON.parse(text);
+    var d = sanitizeImportedData(JSON.parse(text));
+    if (d.settings && !window.confirm("导入文件带有设置（可能包含厂商地址、请求头、额外参数）。\n确认应用这些设置吗？取消则只导入工作流，保留本机设置和 Key。"))
+      delete d.settings;
     snapshot();
     if (d && Array.isArray(d.workflows) && d.workflows.length){
       state.workflows = d.workflows;
@@ -5410,7 +6772,7 @@ document.getElementById("importInput").addEventListener("change", function(e){
       var keepProviders = state.settings.providerCfg;
       state.settings = Object.assign({}, DEFAULT_SETTINGS, d.settings);
       normalizeSettings(d.settings);
-      normalizeRatioDefaults(d.settings);
+      normalizeRatioDefaults(d.settings); normalizeResDefaults(d.settings);
       if (!state.settings.key) state.settings.key = keepKey;
       /* 导入文件不带厂商 Key 时保留本机已填的各厂商配置 */
       if (!d.settings.providerCfg && keepProviders) state.settings.providerCfg = keepProviders;
@@ -5980,14 +7342,16 @@ fxPlay(document);
 renderAgentMsgs();
 updateModelPill();
 restoreSaveDir();
+scheduleAutoDetectAll(800); /* 打开应用自动后台检测能用模型（缓存没过期不重探） */
 logEvent("info", "启动", "工作流「" + (activeWorkflow() ? activeWorkflow().name : "") +
   "」已恢复，节点 " + state.nodes.length + " 个，工作流共 " + state.workflows.length + " 个");
 /* 首次打开是干净的空画布，从左侧工具栏新建或上传 */
 
 /* 供自动化验证用的只读钩子 */
+registerProxyHosts();
 window.__nodeflow = {
   state: state, buildImageBody: buildImageBody, buildVideoBody: buildVideoBody,
-  generate: generate, addNodeAtCenter: addNodeAtCenter, addRef: addRef,
+  generate: generate, addNodeAtCenter: addNodeAtCenter, addRef: addRef, smartConnect: smartConnect, repairTailFrameLinks: repairTailFrameLinks, frameRefIndexes: frameRefIndexes, refRoles: refRoles,
   syncPromptTokens: syncPromptTokens, renderAll: renderAll, save: save,
   estimateVideoCost: estimateVideoCost, effectiveVideoParams: effectiveVideoParams,
   logEvent: logEvent, getLogs: function(){ return logs; }, buildChatBody: buildChatBody,
@@ -6001,7 +7365,8 @@ window.__nodeflow = {
   getAgentMsgs: function(){ return agentMsgs; }, mediaHeight: mediaHeight,
   setSelected: function(ids){ selected={}; ids.forEach(function(id){selected[id]=true;}); },
   filteredLogs: filteredLogs, createNode: createNode, nextNodeTitle: nextNodeTitle,
-  deleteNodes: deleteNodes, duplicateNode: duplicateNode, rememberRatio: rememberRatio,
+  deleteNodes: deleteNodes, duplicateNode: duplicateNode, rememberRatio: rememberRatio, rememberRes: rememberRes,
+  rememberedRes: rememberedRes, clampResForModel: clampResForModel, imgSizeFor: imgSizeFor,
   buildVideoRequest: buildVideoRequest, buildImageRequest: buildImageRequest,
   buildChatRequest: buildChatRequest, providerCfgFor: providerCfgFor,
   providerHeaders: providerHeaders, klingJwt: klingJwt, normalizeSettings: normalizeSettings,
@@ -6016,11 +7381,32 @@ window.__nodeflow = {
   promptOptionsFor: promptOptionsFor, syncPromptFromPf: syncPromptFromPf, deriveNode: deriveNode,
   promptFieldsHtml: promptFieldsHtml, freePromptHtml: freePromptHtml,
   openEditor: openEditor, closeEditor: closeEditor, editorHtml: editorHtml,
-  detectModels: detectModels, modelOpened: modelOpened,
+  detectModels: detectModels, modelOpened: modelOpened, markModelBlocked: markModelBlocked,
+  scheduleAutoDetect: scheduleAutoDetect, scheduleAutoDetectAll: scheduleAutoDetectAll,
+  availabilityFresh: availabilityFresh,
+  keyFingerprint: keyFingerprint,
+  getModelDetectInFlight: function(){ return modelDetectInFlight; },
+  agentContext: agentContext, agentProviderContext: agentProviderContext,
+  isAgentQuery: isAgentQuery, agentQueryReply: agentQueryReply,
+  agentModelReport: agentModelReport, handleAgentPlan: handleAgentPlan,
+  executePlan: executePlan, planNeedsConfirm: planNeedsConfirm, localIntent: localIntent,
   parseApiSupported: parseApiSupported, parseModelRowUsable: parseModelRowUsable,
   classifyProbeResult: classifyProbeResult, probeRequestFor: probeRequestFor,
   modelSelectOptions: modelSelectOptions, usableModelList: usableModelList,
-  normalizeModelId: normalizeModelId, getAvailability: getAvailability, PROVIDERS: PROVIDERS
+  normalizeModelId: normalizeModelId, getAvailability: getAvailability, PROVIDERS: PROVIDERS,
+  ensureUsableModel: ensureUsableModel, isChatOnly: isChatOnly,
+  hasExplicitIntent: hasExplicitIntent, chatReplyFor: chatReplyFor,
+  extractUserSpec: extractUserSpec, enforcePlanSpec: enforcePlanSpec,
+  planSummaryItems: planSummaryItems, planNeedsConfirm: planNeedsConfirm,
+  parseKeepChange: parseKeepChange, setKeepChange: setKeepChange,
+  openPickerItems: openPickerItems, insertRef: insertRef,
+  agentMaybePicker: agentMaybePicker, agentRefsAdd: agentRefsAdd,
+  getAgentRefs: function(){ return agentRefs; }, syncPrompt: syncPrompt,
+  promptFieldsHtml: promptFieldsHtml,
+  safeInsets: safeInsets, fitView: fitView, locateNode: locateNode,
+  proxyUrlFor: proxyUrlFor, proxyHostAllowed: proxyHostAllowed,
+  proxyHostWhitelisted: proxyHostWhitelisted, confirmCustomProxyHost: confirmCustomProxyHost,
+  proxyRouteHint: proxyRouteHint
 };
 
 /* ============================================================
